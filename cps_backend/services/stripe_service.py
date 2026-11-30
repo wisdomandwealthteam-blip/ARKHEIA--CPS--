@@ -447,19 +447,37 @@ def _handle_checkout_completed(session: dict, event_id: str, completed_at: Any =
     — Stripe redeliveries are recorded no-ops. Trial checkouts get a separate
     finite entitlement, never a permanent single-report unlock. Other
     subscriptions are driven by customer.subscription.* events instead."""
-    metadata = session.get("metadata") or {}
+    metadata = session.get("metadata")
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid checkout metadata")
     if _is_clearcheck_trial(metadata):
         _handle_paid_trial(session, completed_at)
         return
-    if metadata.get("purpose") != "clearcheck_unlock":
+    purpose = metadata.get("purpose")
+    if purpose is not None and purpose != "clearcheck_unlock":
         logger.info("checkout session is not a clearcheck unlock (no-op)")
         return
     if session.get("mode") != "payment" or session.get("payment_status") != "paid":
         logger.info("clearcheck checkout is not a paid one-time payment (no-op)")
         return
     check_id = metadata.get("check_id")
-    if not check_id:
+    if check_id is None or check_id == "":
+        check_id = session.get("client_reference_id")
+    if check_id is None or check_id == "":
         logger.error("clearcheck checkout lacks a check_id; no unlock performed")
+        return
+    if not isinstance(check_id, str) or not check_id.strip():
+        raise ValueError("Invalid checkout check identifier")
+    # Historical sessions may omit purpose. Recognize an explicit check_id,
+    # or a ClearCheck-prefixed client reference, but never unrelated products,
+    # plans, or tenant references. Exact IDs are preserved for legacy records.
+    if purpose is None and (
+        metadata.get("product") or metadata.get("plan")
+        or (not metadata.get("check_id") and not check_id.startswith("chk_"))
+    ):
+        logger.info("checkout session is not a clearcheck unlock (no-op)")
         return
     outcome = clearcheck_store.mark_unlocked(check_id, event_id)
     if outcome == clearcheck_store.UNKNOWN_CHECK:

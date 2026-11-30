@@ -8,7 +8,7 @@ Flow:
      redacted preview (masked identifiers only) and a check_id.
   2. POST /api/clearcheck/checkout  — get a Stripe Checkout URL for the
      one-time unlock payment, or pass plan=trial_7d for a $1 seven-day trial.
-  3. Stripe calls /billing/webhook with checkout.session.completed, which
+  3. Stripe calls /api/stripe/webhook with checkout.session.completed, which
      records paid access on disk (signature-verified, idempotent).
   4. GET /api/clearcheck/report/{check_id} — 402 until unlocked or accompanied
      by an opaque session_id for a paid, unexpired, non-revoked trial.

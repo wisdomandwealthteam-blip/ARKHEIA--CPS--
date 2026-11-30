@@ -31,7 +31,8 @@ is declared. Interactive API documentation remains at `GET /docs`.
   `POST /risk/aggregate`.
 - Billing: `POST /billing/create-checkout-session`,
   `POST /billing/create-portal-session`, `GET /billing/status`,
-  `POST /billing/webhook` (intentionally omitted from the public schema).
+  `POST /api/stripe/webhook` (compatibility aliases: `/billing/webhook`,
+  `/api/clearcheck/webhook`; all intentionally omitted from the public schema).
 - ClearCheck: `POST /api/clearcheck/preview`, `POST /api/clearcheck/checkout`,
   `GET /api/clearcheck/report/{check_id}`, `GET /api/clearcheck/trial/status`,
   `POST /api/clearcheck/trial/portal`.
@@ -98,6 +99,24 @@ On Render (see `02_render-1.yaml`), set:
   called cross-origin from the browser.
 - `CPS_FRONTEND_BASE_URL` — the Netlify site URL, so Stripe checkout
   success/cancel redirects land back on the ClearCheck page.
+- `STRIPE_WEBHOOK_SECRET` — the signing secret for the Stripe endpoint
+  `https://arkheia-cps-10.onrender.com/api/stripe/webhook`. The webhook verifies
+  the raw body and `Stripe-Signature` before processing; no API key is required.
+- `CPS_CLEARCHECK_STORE_PATH` — optional full path to the existing check store;
+  defaults to `data/clearcheck_checks.json`. With Render's repository working
+  directory and disk mounted at `/opt/render/project/src/data`, this resolves
+  to `/opt/render/project/src/data/clearcheck_checks.json`. Keep the store on
+  the persistent disk and use one process/instance for this JSON-backed store.
+
+Signed, paid one-time `checkout.session.completed` events (and delayed
+`checkout.session.async_payment_succeeded` events) unlock an existing check
+using `metadata.check_id`, falling back to `client_reference_id`. Current
+checkouts carry `purpose=clearcheck_unlock`. Historical marker-free checkouts
+must carry an explicit metadata check ID or a `chk_` client reference and no
+other product/plan marker. Metadata takes precedence; unrelated subscriptions
+and trials do not permanently unlock reports. Duplicate event IDs are no-ops;
+unknown checks or disk failures return 503 so Stripe can retry. This does not
+replay previously failed production events automatically.
 
 ## Security notes
 

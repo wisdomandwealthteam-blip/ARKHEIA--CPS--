@@ -76,6 +76,12 @@ fastapi_app = FastAPI(
 fastapi_app.include_router(health.router)
 fastapi_app.include_router(risk.router)
 fastapi_app.include_router(billing.router)
+# All webhook URLs share signature verification, dispatch, and disk persistence.
+# Keep /billing/webhook for existing Stripe endpoint configurations.
+for webhook_path in ("/api/stripe/webhook", "/api/clearcheck/webhook"):
+    fastapi_app.add_api_route(
+        webhook_path, billing.stripe_webhook, methods=["POST"], include_in_schema=False
+    )
 fastapi_app.include_router(clearcheck.router)
 fastapi_app.include_router(governance.router)
 # ARKHEIA DVE verify-only receipt gateway (additive): /v1/verify-receipt,
