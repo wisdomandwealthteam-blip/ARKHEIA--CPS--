@@ -20,6 +20,7 @@ from cps_backend.services.auth import ApiKeyContext, get_api_key_context
 from cps_backend.services.billing_store import BillingStoreError, get_subscription
 from cps_backend.services.stripe_service import (
     ClearCheckUnknownCheckError,
+    StripeCheckoutConfigurationError,
     StripeNotConfiguredError,
     construct_webhook_event,
     create_checkout_session,
@@ -35,6 +36,7 @@ router = APIRouter(prefix="/billing", tags=["billing"])
 @router.post("/create-checkout-session", response_model=CheckoutSessionResponse)
 def create_checkout(
     body: CheckoutSessionRequest,
+    request: Request,
     ctx: ApiKeyContext = Depends(get_api_key_context),
 ) -> CheckoutSessionResponse:
     if body.tier == Tier.FREE:
@@ -48,16 +50,23 @@ def create_checkout(
             tenant_id=ctx.tenant_id,
             tier=body.tier,
             customer_email=body.customer_email,
+            request_base_url=str(request.base_url),
         )
     except StripeNotConfiguredError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
         )
+    except StripeCheckoutConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Checkout is temporarily unavailable due to a configuration issue.",
+        ) from None
     return CheckoutSessionResponse(checkout_url=url)
 
 
 @router.post("/create-portal-session", response_model=PortalSessionResponse)
 def create_portal(
+    request: Request,
     ctx: ApiKeyContext = Depends(get_api_key_context),
 ) -> PortalSessionResponse:
     record = get_subscription(ctx.tenant_id)
@@ -69,11 +78,18 @@ def create_portal(
             "once via checkout.",
         )
     try:
-        url = create_portal_session(record.stripe_customer_id)
+        url = create_portal_session(
+            record.stripe_customer_id, request_base_url=str(request.base_url),
+        )
     except StripeNotConfiguredError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
         )
+    except StripeCheckoutConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Billing portal is temporarily unavailable due to a configuration issue.",
+        ) from None
     return PortalSessionResponse(portal_url=url)
 
 

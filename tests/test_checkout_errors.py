@@ -30,7 +30,7 @@ def isolated_settings(tmp_path):
     overrides = {
         "clearcheck_store_path": str(tmp_path / "checks.json"),
         "stripe_secret_key": KEY,
-        "frontend_base_url": "https://frontend.example.invalid",
+        "public_base_url": "https://frontend.example.invalid",
         "clearcheck_price_cents": 999,
     }
     originals = {name: getattr(settings, name) for name in overrides}
@@ -274,7 +274,10 @@ def test_stripe_service_errors_are_safely_mapped(
     assert PROVIDER_MESSAGE not in caplog.text
     assert EMAIL not in caplog.text
     assert KEY not in caplog.text
-    service.assert_called_once_with(check_id=saved_check, customer_email=EMAIL)
+    service.assert_called_once_with(
+        check_id=saved_check, customer_email=EMAIL,
+        request_base_url="http://testserver/",
+    )
     stripe_create.assert_not_called()
 
 

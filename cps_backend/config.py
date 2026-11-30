@@ -95,7 +95,19 @@ class Settings:
         "STRIPE_PRICE_ID_ENTERPRISE", ""
     )
 
-    # Where Stripe Checkout / the Customer Portal should redirect back to.
+    # Preferred public origin for Stripe returns. Keep None distinct from an
+    # explicitly empty/invalid value: configured URLs must fail closed at use.
+    # Validation errors never include the configured value (it may contain a
+    # mistakenly pasted credential). Request handlers supply request.base_url;
+    # non-request callers fall back to Render's origin, then localhost:8000.
+    public_base_url: str | None = field(
+        default_factory=lambda: os.environ.get("PUBLIC_BASE_URL")
+    )
+    render_external_url: str | None = field(
+        default_factory=lambda: os.environ.get("RENDER_EXTERNAL_URL")
+    )
+
+    # Historical configuration retained for compatibility, not Stripe returns.
     frontend_base_url: str = os.environ.get(
         "CPS_FRONTEND_BASE_URL", "http://localhost:5173"
     ).strip()

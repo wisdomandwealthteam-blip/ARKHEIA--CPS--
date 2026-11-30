@@ -31,7 +31,7 @@ def isolated_settings(tmp_path, monkeypatch):
         "billing_store_path": str(tmp_path / "subscriptions.json"),
         "stripe_secret_key": "sk_test_fake",
         "stripe_webhook_secret": WEBHOOK_SECRET,
-        "frontend_base_url": "https://frontend.example/app/",
+        "public_base_url": "https://frontend.example/app/",
         "clearcheck_price_cents": 999,
     }
     original = {key: getattr(settings, key) for key in updates}
@@ -247,7 +247,7 @@ def fake_session(monkeypatch, url="https://checkout.stripe.com/c/pay?token=abc")
 
 def test_callback_urls_encode_both_frontend_contracts_and_preserve_path(monkeypatch):
     captured = fake_session(monkeypatch)
-    object.__setattr__(settings, "frontend_base_url", "https://frontend.example/app///")
+    object.__setattr__(settings, "public_base_url", "https://frontend.example/app///")
     check_id = "chk_a&checkout=evil ?#ü"
     result = stripe_service.create_clearcheck_checkout_session(check_id, "private@example.com")
     assert result == "https://checkout.stripe.com/c/pay?token=abc"
@@ -271,9 +271,9 @@ def test_callback_urls_encode_both_frontend_contracts_and_preserve_path(monkeypa
     "http://localhost:5173", "https://frontend.example", "https://frontend.example/app/",
     "https://[::1]:8443/app", "https://fairnes.netlify.app", "Https://fairnes.netlify.app",
 ])
-def test_valid_frontend_urls_are_accepted(url, monkeypatch):
+def test_valid_public_urls_are_accepted(url, monkeypatch):
     captured = fake_session(monkeypatch)
-    object.__setattr__(settings, "frontend_base_url", url)
+    object.__setattr__(settings, "public_base_url", url)
     stripe_service.create_clearcheck_checkout_session(CHECK_ID)
     assert len(captured) == 1
 
@@ -287,9 +287,9 @@ def test_valid_frontend_urls_are_accepted(url, monkeypatch):
     "https://frontend.example:99999", "https://frontend.example:notaport",
     "https://[::1", "https://bad%2fhost.example", "https://.",
 ])
-def test_invalid_frontend_urls_are_rejected_before_stripe_call(url, monkeypatch):
+def test_invalid_public_urls_are_rejected_before_stripe_call(url, monkeypatch):
     captured = fake_session(monkeypatch)
-    object.__setattr__(settings, "frontend_base_url", url)
+    object.__setattr__(settings, "public_base_url", url)
     with pytest.raises(stripe_service.StripeCheckoutConfigurationError):
         stripe_service.create_clearcheck_checkout_session(CHECK_ID)
     assert not captured
@@ -328,7 +328,7 @@ def test_invalid_price_is_rejected_before_call(price, monkeypatch):
 def test_invalid_checkout_configuration_returns_safe_503(monkeypatch):
     save_check()
     fake_session(monkeypatch)
-    object.__setattr__(settings, "frontend_base_url", "https://user:secret@example.com/?x=1")
+    object.__setattr__(settings, "public_base_url", "https://user:secret@example.com/?x=1")
     response = client.post("/api/clearcheck/checkout", json={"check_id": CHECK_ID})
     assert response.status_code == 503
     assert "secret" not in response.text

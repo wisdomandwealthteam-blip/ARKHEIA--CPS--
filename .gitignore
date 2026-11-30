@@ -5,3 +5,5 @@ data/
 secrets/
 var/arkheia-ledger/
 vendor/arkheia-receipts/.venv-verify/
+clearcheck_frontend/node_modules/
+clearcheck_frontend/dist/

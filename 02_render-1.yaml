@@ -5,6 +5,8 @@ services:
     plan: starter
     region: oregon
 
+    # static/clearcheck is committed; rebuild via clearcheck_frontend before push.
+    # The Python process serves the UI and API on the same origin.
     buildCommand: pip install -r requirements.txt
 
     startCommand: uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT
@@ -43,6 +45,9 @@ services:
         sync: false
       - key: STRIPE_PRICE_ID_ENTERPRISE
         sync: false
+      # Optional PUBLIC_BASE_URL can pin this service's public origin. If unset,
+      # consumer Stripe returns use the request base URL (never ericscott.ai).
+      # CPS_FRONTEND_BASE_URL below is retained as historical configuration only.
       - key: CPS_FRONTEND_BASE_URL
         sync: false
       - key: CPS_BILLING_STORE_PATH

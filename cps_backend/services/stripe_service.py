@@ -50,7 +50,7 @@ class StripeNotConfiguredError(Exception):
 
 
 class StripeCheckoutConfigurationError(Exception):
-    """Raised when ClearCheck checkout configuration is invalid."""
+    """Raised when checkout or portal return configuration is invalid."""
 
 
 class StripeCheckoutInvalidSessionError(Exception):
@@ -100,6 +100,9 @@ def _validated_url(value: object, *, schemes: set[str], no_query_fragment: bool 
             or parsed.password is not None
             or parsed.netloc.endswith(":")
             or "%" in host
+            or (("[" in parsed.netloc or "]" in parsed.netloc) and not re.fullmatch(
+                r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc
+            ))
         ):
             raise ValueError("Invalid URL")
         try:
@@ -116,10 +119,41 @@ def _validated_url(value: object, *, schemes: set[str], no_query_fragment: bool 
         raise ValueError("Invalid URL") from None
 
 
+def _public_return_base_url(request_base_url: str | None = None) -> str:
+    """Resolve a trusted return base without reading redirect/query headers.
+
+    PUBLIC_BASE_URL is the explicit deployment override. Otherwise routers
+    supply Starlette's request.base_url; Uvicorn, not application code, handles
+    the scheme from trusted proxy headers. Never consume X-Forwarded-Host here.
+    Render's external URL and localhost are only for non-request callers.
+    """
+    if settings.public_base_url is not None:
+        value = settings.public_base_url
+    elif request_base_url is not None:
+        value = request_base_url
+    elif settings.render_external_url is not None:
+        value = settings.render_external_url
+    else:
+        value = "http://localhost:8000"
+    try:
+        parsed = _validated_url(
+            value, schemes={"http", "https"}, no_query_fragment=True,
+        )
+    except ValueError:
+        raise StripeCheckoutConfigurationError(
+            "Billing return URL is not configured correctly."
+        ) from None
+    return urlunsplit((
+        parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/", "", "",
+    ))
+
+
 def create_checkout_session(
     tenant_id: str,
     tier: Tier,
     customer_email: str | None = None,
+    *,
+    request_base_url: str | None = None,
 ) -> str:
     """Creates a Stripe Checkout session for upgrading `tenant_id` to
     `tier`. Returns the URL the frontend should redirect the user to.
@@ -141,6 +175,7 @@ def create_checkout_session(
             f"Set STRIPE_PRICE_ID_{tier.value.upper()} — see docs/BILLING.md."
         )
 
+    base_url = _public_return_base_url(request_base_url)
     # NOTE: the frontend is a single-page app with tab state, not a real
     # router (no /billing path exists) — so these redirect to the root
     # with a query param, and App.jsx reads that param on mount to jump
@@ -149,8 +184,8 @@ def create_checkout_session(
     session = stripe.checkout.Session.create(
         mode="subscription",
         line_items=[{"price": price_id, "quantity": 1}],
-        success_url=f"{settings.frontend_base_url}/?checkout=success",
-        cancel_url=f"{settings.frontend_base_url}/?checkout=cancelled",
+        success_url=f"{base_url}?checkout=success",
+        cancel_url=f"{base_url}?checkout=cancelled",
         customer_email=customer_email,
         client_reference_id=tenant_id,
         # This is how the webhook handler knows which tenant a Stripe
@@ -172,6 +207,8 @@ def create_checkout_session(
 def create_clearcheck_checkout_session(
     check_id: str,
     customer_email: str | None = None,
+    *,
+    request_base_url: str | None = None,
 ) -> str:
     """Creates a one-time-payment Stripe Checkout session that unlocks
     the full ClearCheck report for `check_id`. The check_id travels in
@@ -182,25 +219,12 @@ def create_clearcheck_checkout_session(
     price = settings.clearcheck_price_cents
     if type(price) is not int or price <= 0:
         raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
-    try:
-        frontend = _validated_url(
-            settings.frontend_base_url,
-            schemes={"http", "https"},
-            no_query_fragment=True,
-        )
-    except ValueError:
-        raise StripeCheckoutConfigurationError(
-            "ClearCheck checkout is not configured."
-        ) from None
+    base_url = _public_return_base_url(request_base_url)
 
     def callback(result: str) -> str:
-        return urlunsplit((
-            frontend.scheme,
-            frontend.netloc,
-            frontend.path.rstrip("/") + "/",
-            urlencode({"clearcheck": result, "checkout": result, "check_id": check_id}),
-            "",
-        ))
+        return base_url + "?" + urlencode({
+            "clearcheck": result, "checkout": result, "check_id": check_id,
+        })
 
     session = stripe.checkout.Session.create(
         mode="payment",
@@ -231,7 +255,11 @@ def create_clearcheck_checkout_session(
     return checkout_url
 
 
-def create_clearcheck_trial_checkout_session(customer_email: str | None = None) -> str:
+def create_clearcheck_trial_checkout_session(
+    customer_email: str | None = None,
+    *,
+    request_base_url: str | None = None,
+) -> str:
     """Charge $1 now and, when configured, start a seven-day subscription trial.
 
     Price IDs are runtime environment variables so this addition does not
@@ -240,12 +268,13 @@ def create_clearcheck_trial_checkout_session(customer_email: str | None = None) 
     Price must be recurring. Missing either falls back to a $1 payment only.
     """
     _require_configured()
+    base_url = _public_return_base_url(request_base_url)
     setup_price = os.environ.get("STRIPE_TRIAL_SETUP_PRICE_ID", "").strip()
     monthly_price = os.environ.get("STRIPE_MONTHLY_PRICE_ID", "").strip()
     metadata = {"plan": "trial_7d", "product": "clearcheck_gate"}
     params: dict[str, Any] = {
-        "success_url": "https://ericscott.ai/?trial=active&session_id={CHECKOUT_SESSION_ID}",
-        "cancel_url": "https://ericscott.ai/?trial=canceled",
+        "success_url": f"{base_url}?trial=active&session_id={{CHECKOUT_SESSION_ID}}",
+        "cancel_url": f"{base_url}?trial=canceled",
         "customer_email": customer_email,
         "metadata": metadata,
     }
@@ -284,20 +313,29 @@ def create_clearcheck_trial_checkout_session(customer_email: str | None = None) 
     return checkout_url
 
 
-def create_portal_session(stripe_customer_id: str) -> str:
+def create_portal_session(
+    stripe_customer_id: str,
+    *,
+    request_base_url: str | None = None,
+) -> str:
     """Creates a Stripe Customer Portal session so the user can manage
     their existing subscription (update card, cancel, view invoices)
     without you building any of that UI yourself."""
     _require_configured()
 
+    base_url = _public_return_base_url(request_base_url)
     session = stripe.billing_portal.Session.create(
         customer=stripe_customer_id,
-        return_url=f"{settings.frontend_base_url}/?tab=billing",
+        return_url=f"{base_url}?tab=billing",
     )
     return session.url
 
 
-def create_clearcheck_trial_portal_session(session_id: str) -> str | None:
+def create_clearcheck_trial_portal_session(
+    session_id: str,
+    *,
+    request_base_url: str | None = None,
+) -> str | None:
     """Only the signed-webhook record, never the request, selects a customer.
 
     A paid customer's portal remains available after trial expiry/cancellation
@@ -312,7 +350,9 @@ def create_clearcheck_trial_portal_session(session_id: str) -> str | None:
             "subscription or automatic renewal to cancel; access expires "
             "after seven days."
         )
-    portal_url = create_portal_session(record.stripe_customer_id)
+    portal_url = create_portal_session(
+        record.stripe_customer_id, request_base_url=request_base_url,
+    )
     try:
         _validated_url(portal_url, schemes={"https"})
     except ValueError:

@@ -207,11 +207,15 @@ def clearcheck_checkout(
             )
     try:
         if body.plan == "trial_7d":
-            url = create_clearcheck_trial_checkout_session(customer_email=body.customer_email)
+            url = create_clearcheck_trial_checkout_session(
+                customer_email=body.customer_email,
+                request_base_url=str(request.base_url),
+            )
         else:
             url = create_clearcheck_checkout_session(
                 check_id=body.check_id,
                 customer_email=body.customer_email,
+                request_base_url=str(request.base_url),
             )
     except StripeNotConfiguredError:
         return error_response(
@@ -269,10 +273,13 @@ def clearcheck_trial_status(
 def clearcheck_trial_portal(
     body: TrialPortalRequest,
     response: Response,
+    request: Request,
 ) -> TrialPortalResponse:
     response.headers["Cache-Control"] = "no-store"
     try:
-        url = create_clearcheck_trial_portal_session(body.session_id)
+        url = create_clearcheck_trial_portal_session(
+            body.session_id, request_base_url=str(request.base_url),
+        )
     except ClearCheckNoRecurringSubscriptionError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -289,6 +296,12 @@ def clearcheck_trial_portal(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Billing portal is not configured.",
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except StripeCheckoutConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Billing portal is temporarily unavailable due to a configuration issue.",
             headers={"Cache-Control": "no-store"},
         ) from None
     except StripeCheckoutInvalidSessionError:

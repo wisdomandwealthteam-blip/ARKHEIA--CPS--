@@ -1,0 +1,34 @@
+name: ClearCheck frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'clearcheck_frontend/**'
+      - 'static/clearcheck/**'
+      - '.github/workflows/clearcheck-frontend.yml'
+  pull_request:
+    paths:
+      - 'clearcheck_frontend/**'
+      - 'static/clearcheck/**'
+      - '.github/workflows/clearcheck-frontend.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-committed-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clearcheck_frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: clearcheck_frontend/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run check:build

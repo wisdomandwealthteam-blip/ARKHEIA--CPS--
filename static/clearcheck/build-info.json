@@ -1,0 +1,6 @@
+{
+  "product": "ClearCheck",
+  "source_directory": "clearcheck_frontend",
+  "source_sha256": "5164d547db66319ea23a6ff884645ed0a35b29a427db04caeb20722c9a619b94",
+  "api_mode": "same-origin"
+}

@@ -62,51 +62,78 @@ Backend code lives at the repository root in `cps_backend/`:
 
 Tests live in `tests/` and run with `pytest`.
 
-## ClearCheck frontend
+## ClearCheck frontend on Render
 
-The consumer-facing ClearCheck UI is a static site (no build step) in
-`frontend/`, deployed to Netlify via `netlify.toml`. It drives the flow:
+ClearCheck™ is served at **https://arkheia-cps-10.onrender.com/** by the same
+`cps_backend.main:app` process as its API. `/clearcheck` opens account entry
+directly; existing `/?tab=clearcheck` and Stripe return queries also work.
+The separate ericscott.ai/ClearGate deployment is not involved.
 
-1. `POST /api/clearcheck/preview` — enter check details (with live, local
-   masking previews mirroring `cps_backend/utils/redaction.py`), get the
-   redacted preview: `check_id`, `findings_count`, `redacted_summary`,
-   jurisdiction metadata, and the non-legal-advice notice.
-2. Locked state — `POST /api/clearcheck/checkout` redirects to Stripe for
-   the one-time unlock payment (`?clearcheck=success|cancelled` lands back
-   on the page and auto-retries report retrieval).
-3. `GET /api/clearcheck/report/{check_id}` — 402 while locked, full
-   findings table once unlocked.
-
-### API base resolution (`frontend/config.js`)
-
-- `?api=<url>` query parameter (persisted to localStorage) — highest priority
-- on `localhost` / `127.0.0.1` — `http://localhost:8000`
-- anywhere else (the deployed Netlify site) — `https://arkheia-cps-10.onrender.com`
-
-### Local testing
+Maintainable React source, public assets, the npm lockfile, and frontend tests
+live in `clearcheck_frontend/`. The committed production bundle lives in
+`static/clearcheck/`. The existing Render build command remains
+`pip install -r requirements.txt`; it does not need Node at runtime or during
+deployment. Rebuild and commit the static output whenever frontend source changes:
 
 ```bash
-uvicorn cps_backend.main:app --reload            # API on :8000, CORS open by default
-python -m http.server 5173 --directory frontend  # UI on http://localhost:5173
+npm ci --ignore-scripts --prefix clearcheck_frontend
+npm test --prefix clearcheck_frontend
+npm run build --prefix clearcheck_frontend
+npm run check:build --prefix clearcheck_frontend
+python -m pytest -q
 ```
 
-### Deployed configuration
+`check:build` rebuilds into a temporary directory and compares all output bytes
+against the committed files. `build-info.json` records a SHA-256 commitment to
+the frontend source/configuration; it is build provenance, not a report signature.
+The frontend CI workflow rejects stale bundles. The historical `frontend/`
+directory remains only for compatibility/reference and its regression tests;
+it is not served by the Render root. No Netlify runtime or deployment is required.
 
-On Render (see `02_render-1.yaml`), set:
+### Same-origin behavior and local development
 
-- `CPS_ALLOWED_ORIGINS` — comma-separated list including the Netlify origin
-  (e.g. `https://<your-site>.netlify.app`); the ClearCheck endpoints are
-  called cross-origin from the browser.
-- `CPS_FRONTEND_BASE_URL` — the Netlify site URL, so Stripe checkout
-  success/cancel redirects land back on the ClearCheck page.
-- `STRIPE_WEBHOOK_SECRET` — the signing secret for the Stripe endpoint
-  `https://arkheia-cps-10.onrender.com/api/stripe/webhook`. The webhook verifies
-  the raw body and `Stripe-Signature` before processing; no API key is required.
-- `CPS_CLEARCHECK_STORE_PATH` — optional full path to the existing check store;
-  defaults to `data/clearcheck_checks.json`. With Render's repository working
-  directory and disk mounted at `/opt/render/project/src/data`, this resolves
-  to `/opt/render/project/src/data/clearcheck_checks.json`. Keep the store on
-  the persistent disk and use one process/instance for this JSON-backed store.
+All active frontend API requests are relative: `/api/clearcheck/*`, other
+`/api/*` gates, `/billing/*`, `/risk/*`, and `/health`. There is no browser API
+origin override. Account numbers retain the original browser-side masking
+algorithm before submission; deterministic backend Check IDs and disclosures
+are unchanged. Report access remains server-enforced, never granted by a return
+query. The service worker never intercepts APIs, billing, docs, or credential
+query traffic.
+
+```bash
+uvicorn cps_backend.main:app --reload  # API plus committed frontend on :8000
+npm run dev --prefix clearcheck_frontend  # optional hot reload on :5173
+```
+
+Vite proxies the relative backend paths to `http://127.0.0.1:8000` in local
+development. In production they remain on the current Render origin, without
+a CORS dependency. Existing CORS settings are retained for older external clients.
+Only known SPA pages and public assets are served: unknown APIs, missing assets,
+private files, and arbitrary paths remain 404s, not the HTML shell.
+
+### Stripe and persistent disk configuration
+
+Consumer Stripe success/cancel/portal returns use validated `PUBLIC_BASE_URL`
+when configured; otherwise they use the current request base URL. Non-request
+service calls can use `RENDER_EXTERNAL_URL` (then localhost for local work).
+For a pinned production origin, set `PUBLIC_BASE_URL` to
+`https://arkheia-cps-10.onrender.com`. Do not set it to ericscott.ai or the old
+Netlify URL. Invalid configured values fail closed rather than creating a
+checkout with an unsafe redirect. The legacy `CPS_FRONTEND_BASE_URL` is not a
+consumer redirect source.
+
+Keep `STRIPE_WEBHOOK_SECRET` set to the signing secret for
+`https://arkheia-cps-10.onrender.com/api/stripe/webhook`. Both
+`/api/clearcheck/webhook` and `/billing/webhook` remain compatibility aliases,
+sharing the same raw-body signature verification. Never paste secrets into source.
+
+`CPS_CLEARCHECK_STORE_PATH` remains configurable, defaulting to
+`data/clearcheck_checks.json`. With the existing Render repository directory and
+persistent disk mount, this resolves to
+`/opt/render/project/src/data/clearcheck_checks.json`. Keep the store on that
+disk and use one process/instance for this JSON-backed store. Frontend static
+files are outside the data directory and cannot expose records through static
+serving. No disk contents are migrated or reset by this frontend consolidation.
 
 Signed, paid one-time `checkout.session.completed` events (and delayed
 `checkout.session.async_payment_succeeded` events) unlock an existing check

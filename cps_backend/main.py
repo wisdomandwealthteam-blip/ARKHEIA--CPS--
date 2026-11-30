@@ -28,7 +28,7 @@ from cps_backend.product_metadata import (
     commercial_metadata,
 )
 from cps_backend.routers import billing, clearcheck, governance, health, receipts, risk
-from cps_backend.routers import clearance, platform_checks
+from cps_backend.routers import clearance, consumer_site, platform_checks
 from cps_backend.schemas.common import ErrorResponse
 from cps_backend.utils.logging_setup import logger
 from cps_backend.utils.redaction import safe_validation_errors
@@ -47,32 +47,9 @@ fastapi_app = FastAPI(
     license_info={"name": PRODUCT_LICENSE},
 )
 
-# Production Frontend <-> Backend Integration
-#
-# Verified Production Flow:
-# Frontend: https://fairnes.netlify.app
-# Backend:  https://arkheia-cps-10.onrender.com
-#
-# CORS origins are normalized at startup to prevent issues caused by:
-# - trailing whitespace
-# - leading whitespace
-# - newline characters
-# - duplicate origin entries
-#
-# Required production origin:
-# https://fairnes.netlify.app
-#
-# Verified flow:
-# Step 1: Client-side PII masking/redaction
-# Step 2: POST /api/clearcheck/preview
-# Step 3: Full report access gated through
-#         POST /api/clearcheck/checkout
-#
-# Health endpoint:
-# GET /health
-#
-# Smoke-test verified:
-# fairnes.netlify.app <-> arkheia-cps-10.onrender.com
+# ClearCheck's committed frontend is served on this origin after API routes.
+# Existing cross-origin clients remain compatible, but the consolidated UI
+# uses relative URLs and does not depend on CORS or Netlify at runtime.
 fastapi_app.include_router(health.router)
 fastapi_app.include_router(risk.router)
 fastapi_app.include_router(billing.router)
@@ -92,6 +69,8 @@ fastapi_app.include_router(platform_checks.router)
 # ARKHEIA Mandate / Aegis-Swarm pre-execution verification (additive):
 # /api/mandate/verify, /api/aegis/evaluate, /api/clearance/head. 503 unless configured.
 fastapi_app.include_router(clearance.router)
+fastapi_app.include_router(consumer_site.router)
+fastapi_app.mount("/assets", consumer_site.assets, name="clearcheck-assets")
 
 # Extend FastAPI's normal, cached schema rather than rebuilding route metadata.
 # This retains schema visibility, security definitions, and operation IDs.

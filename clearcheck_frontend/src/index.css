@@ -1,0 +1,113 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  min-width: 320px;
+  margin: 0;
+  background: #F8FAFC;
+  color: #0F172A;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: #DBEAFE;
+  color: #0F172A;
+}
+
+@layer components {
+  .cc-card {
+    @apply rounded-2xl border border-line bg-white shadow-card;
+  }
+
+  .cc-control {
+    @apply min-h-12 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-3 text-sm leading-5 text-ink transition-colors;
+  }
+
+  .cc-control:hover {
+    @apply border-slate-400;
+  }
+
+  .cc-control:focus-visible {
+    @apply border-signal;
+  }
+
+  .cc-button-primary {
+    @apply inline-flex min-h-12 items-center justify-center gap-2 rounded-lg border border-transparent bg-signal px-5 py-3 font-display text-sm font-semibold leading-5 text-white shadow-sm transition-colors;
+  }
+
+  .cc-button-primary:hover:not(:disabled) {
+    @apply bg-signal-hover;
+  }
+
+  .cc-button-secondary {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 font-display text-sm font-medium leading-5 text-ink transition-colors;
+  }
+
+  .cc-button-secondary:hover:not(:disabled) {
+    @apply border-slate-400 bg-slate-50;
+  }
+
+  .cc-button-primary:disabled,
+  .cc-button-secondary:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+
+  .cc-pill {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-display text-xs font-semibold leading-5;
+  }
+
+  .cc-pill-pass {
+    @apply border-risk-low-border bg-risk-low-bg text-risk-low;
+  }
+
+  .cc-pill-hold {
+    @apply border-risk-moderate-border bg-risk-moderate-bg text-risk-moderate;
+  }
+
+  .cc-pill-high {
+    @apply border-risk-high-border bg-risk-high-bg text-risk-high;
+  }
+
+  .cc-step {
+    @apply flex min-h-14 w-full items-center gap-3 rounded-xl px-3 py-3 text-left font-display text-xs font-semibold transition-colors sm:text-sm;
+  }
+
+  .cc-step-current {
+    @apply bg-blue-50 text-signal;
+  }
+
+  .cc-step-complete {
+    @apply text-signal hover:bg-slate-50;
+  }
+
+  .cc-step-upcoming {
+    @apply cursor-default text-slate-500;
+  }
+}
+
+.focus-ring:focus-visible {
+  outline: 3px solid #1D4ED8;
+  outline-offset: 3px;
+}
+
+.cc-header .focus-ring:focus-visible,
+.cc-hero .focus-ring:focus-visible {
+  outline-color: #93C5FD;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
