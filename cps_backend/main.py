@@ -10,6 +10,7 @@ Or in production (see render.yaml):
 from __future__ import annotations
 
 import uuid
+from http import HTTPStatus
 from typing import get_args
 
 from fastapi import FastAPI, Request, status
@@ -149,7 +150,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         request.method == "POST" and request.url.path == "/api/clearcheck/checkout"
     )
     return JSONResponse(
-        status_code=(status.HTTP_400_BAD_REQUEST if is_checkout else status.HTTP_422_UNPROCESSABLE_ENTITY),
+        status_code=(status.HTTP_400_BAD_REQUEST if is_checkout else HTTPStatus.UNPROCESSABLE_ENTITY.value),
         content=ErrorResponse(
             error="invalid_checkout_request" if is_checkout else "validation_error",
             detail=str(errors),
