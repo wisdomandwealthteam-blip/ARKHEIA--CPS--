@@ -18,13 +18,6 @@ class ErrorResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    app: str
-    environment: str
-    version: str
-    # Platform metadata (additive; defaults keep the schema backward compatible).
-    engine: str = "ARKHEIA DVE™"
-    architecture_version: str = "PLATFORM-ARCHITECTURE-2026-V1"
-    modules: list[str] = ["dve-clearcheck", "dve-riskcheck"]
 
 
 class AggregateRiskOut(BaseModel):

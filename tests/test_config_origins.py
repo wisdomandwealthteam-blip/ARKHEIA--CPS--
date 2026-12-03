@@ -9,7 +9,19 @@ import sys
 
 import pytest
 
-from cps_backend.config import FRONTEND_ORIGIN, _allowed_origins, _env_list
+from cps_backend.config import FRONTEND_ORIGIN, PRODUCTION_FRONTEND_ORIGINS, _allowed_origins, _env_list
+
+
+@pytest.mark.parametrize("raw", [None, "", " \n\t ", "https://other.example.com"])
+def test_all_official_storefront_origins_are_explicit(raw, monkeypatch):
+    if raw is None:
+        monkeypatch.delenv("CPS_ALLOWED_ORIGINS", raising=False)
+    else:
+        monkeypatch.setenv("CPS_ALLOWED_ORIGINS", raw)
+    origins = _allowed_origins()
+    for origin in PRODUCTION_FRONTEND_ORIGINS:
+        assert origins.count(origin) == 1
+    assert "*" not in origins
 
 
 def test_env_list_strips_whitespace_and_newlines(monkeypatch):

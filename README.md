@@ -4,159 +4,68 @@
 
 Website: [ericscott.ai](https://ericscott.ai).
 
-A deterministic pre-execution agent gate providing Mandate verification and
-Aegis-Swarm evaluation, exposed through the existing CPS FastAPI backend.
-The backend also retains deterministic auto and housing risk evaluation,
-subscription billing via Stripe, and the ClearCheck consumer frontend.
+A deterministic pre-execution agent gate providing Mandate verification and Aegis-Swarm evaluation through the CPS FastAPI backend. The backend also retains deterministic auto and housing risk evaluation, subscription billing via Stripe, and ClearCheck verification APIs.
 
-This is a public product-branding update, not a package or API migration.
-Internal imports remain `cps_backend` and `arkheia_clearance`; existing
-routes, CORS configuration, error handling, and Stripe/ClearCheck flows remain
-compatible.
+## Production architecture
 
-## Public API metadata
+The public ClearCheck™ / ARKHEIA DVE™ storefront is a static Netlify deployment, intended at `fairnes.netlify.app` and mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
 
-`GET /openapi.json` advertises the exact title
-`ARKHEIA 7™ — Deterministic Agent Gate` and product version `1.0.1`.
-Its `info.x-commercial` extension identifies the product, brand, version,
-publisher, website, and proprietary license. The OpenAPI contact uses
-ARKHEIA GROUP and the website above; no contact email or legal-document URL
-is declared. Interactive API documentation remains at `GET /docs`.
+`https://arkheia-cps-10.onrender.com` is the API-only Render service. Its start command remains:
 
-### Existing endpoints
+```sh
+uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT
+```
 
-- Clearance: `POST /api/mandate/verify`, `POST /api/aegis/evaluate`,
-  `GET /api/clearance/head`.
-- Health and risk: `GET /health`, `POST /risk/auto`, `POST /risk/housing`,
-  `POST /risk/aggregate`.
-- Billing: `POST /billing/create-checkout-session`,
-  `POST /billing/create-portal-session`, `GET /billing/status`,
-  `POST /api/stripe/webhook` (compatibility aliases: `/billing/webhook`,
-  `/api/clearcheck/webhook`; all intentionally omitted from the public schema).
-- ClearCheck: `POST /api/clearcheck/preview`, `POST /api/clearcheck/checkout`,
-  `GET /api/clearcheck/report/{check_id}`, `GET /api/clearcheck/trial/status`,
-  `POST /api/clearcheck/trial/portal`.
-- Governance: `POST /api/governance/check`,
-  `GET /api/governance/checks/{receipt_id}`.
+It does not mount the historical consumer frontend, serve marketing HTML, or run an SSR frontend. Requests for the old frontend paths and assets return JSON 404 responses. FastAPI's interactive `/docs` and `/redoc` remain developer API documentation, not public marketing pages.
+
+`GET /robots.txt` returns HTTP 200 `text/plain`:
+
+```text
+User-agent: *
+Disallow: /
+```
+
+Backend responses also carry `X-Robots-Tag: noindex, nofollow`. Robots directives are crawler instructions, not authentication, and do not guarantee immediate removal of previously indexed URLs.
+
+`GET /health` returns exactly `{"status":"ok"}`. The async handler has no dependencies and performs no database, filesystem, network, or thread-pool work. `HEAD /health` also returns 200. This is process liveness, not a database or third-party readiness check. An external monitor can use it; the endpoint alone does not configure UptimeRobot or guarantee avoidance of restart/cold-start latency.
+
+CORS always explicitly includes `https://ericscott.ai`, `https://www.ericscott.ai`, and `https://fairnes.netlify.app`. The default is this explicit list, not a wildcard. Additional origins can be supplied through comma-separated `CPS_ALLOWED_ORIGINS`; required storefront origins remain present.
+
+## Public API metadata and endpoints
+
+`GET /openapi.json` advertises `ARKHEIA 7™ — Deterministic Agent Gate` and product version `1.0.1`. Its `info.x-commercial` extension identifies the brand, publisher, website, and proprietary license. Internal imports remain `cps_backend` and `arkheia_clearance`.
+
+- Clearance: `POST /api/mandate/verify`, `POST /api/aegis/evaluate`, `GET /api/clearance/head`.
+- Health and risk: `GET /health`, `POST /risk/auto`, `POST /risk/housing`, `POST /risk/aggregate`.
+- Billing: `POST /billing/create-checkout-session`, `POST /billing/create-portal-session`, `GET /billing/status`.
+- Signed Stripe webhooks: `/api/stripe/webhook`, `/billing/webhook`, `/api/clearcheck/webhook`.
+- ClearCheck: `POST /api/clearcheck/preview`, `POST /api/clearcheck/checkout`, `GET /api/clearcheck/report/{check_id}`, `GET /api/clearcheck/trial/status`, `POST /api/clearcheck/trial/portal`.
+- Governance: `POST /api/governance/check`, `GET /api/governance/checks/{receipt_id}`.
 - Receipt gateway: `POST /v1/verify-receipt`, `GET /v1/public-keys`.
-- Platform checks: `POST /api/settlement/check`, `POST /api/provenance/check`,
-  `POST /api/custody/check`, `POST /api/edge/check`.
+- Platform checks: `POST /api/settlement/check`, `POST /api/provenance/check`, `POST /api/custody/check`, `POST /api/edge/check`.
 
-## License
+## Billing and persistent data
 
-Proprietary commercial software. Copyright (c) Eric A. Scott / ARKHEIA GROUP.
-All rights reserved. The public metadata does not grant an open-source license.
+For the separated production storefront, set `PUBLIC_BASE_URL=https://ericscott.ai` in Render so Stripe success, cancel, and portal callbacks return to the public frontend rather than the API-only domain. The existing URL validator and fail-closed behavior remain unchanged. Missing `PUBLIC_BASE_URL` retains the historical request-origin fallback; production must configure the public storefront explicitly. Local development may use a local frontend URL override.
 
-## Structure
+Keep `STRIPE_WEBHOOK_SECRET` configured for the existing Render webhook endpoint. All aliases share raw-body signature verification and disk persistence. No checkout, webhook replay, payment, or production data migration is needed for this architecture change.
 
-Backend code lives at the repository root in `cps_backend/`:
+`CPS_CLEARCHECK_STORE_PATH` defaults to `data/clearcheck_checks.json`. Keep it on the existing persistent disk at `/opt/render/project/src/data` and use one instance/process for this JSON-backed store. Store contents must never be publicly served. This change does not migrate, reset, or alter existing disk records.
 
-- `main.py` — FastAPI app assembly
-- `config.py` — environment-driven settings
-- `product_metadata.py` — public title, brand, version, publisher, website, and license
-- `routers/` — `/health`, `/risk/auto`, `/risk/housing`, `/risk/aggregate`, `/billing/*` endpoints
-- `services/` — risk evaluation logic, auth, rate limiting, billing, tier logic
-- `schemas/` — Pydantic request/response models
-- `models/` — data models
-- `utils/` — logging, redaction, and shared utilities
+## Development and regression tests
 
-Tests live in `tests/` and run with `pytest`.
-
-## ClearCheck frontend on Render
-
-ClearCheck™ is served at **https://arkheia-cps-10.onrender.com/** by the same
-`cps_backend.main:app` process as its API. `/clearcheck` opens account entry
-directly; existing `/?tab=clearcheck` and Stripe return queries also work.
-The separate ericscott.ai/ClearGate deployment is not involved.
-
-Maintainable React source, public assets, the npm lockfile, and frontend tests
-live in `clearcheck_frontend/`. The committed production bundle lives in
-`static/clearcheck/`. The existing Render build command remains
-`pip install -r requirements.txt`; it does not need Node at runtime or during
-deployment. Rebuild and commit the static output whenever frontend source changes:
-
-```bash
-npm ci --ignore-scripts --prefix clearcheck_frontend
-npm test --prefix clearcheck_frontend
-npm run build --prefix clearcheck_frontend
-npm run check:build --prefix clearcheck_frontend
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
 python -m pytest -q
+uvicorn cps_backend.main:app --reload
 ```
 
-`check:build` rebuilds into a temporary directory and compares all output bytes
-against the committed files. `build-info.json` records a SHA-256 commitment to
-the frontend source/configuration; it is build provenance, not a report signature.
-The frontend CI workflow rejects stale bundles. The historical `frontend/`
-directory remains only for compatibility/reference and its regression tests;
-it is not served by the Render root. No Netlify runtime or deployment is required.
+The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. Update and deploy the standalone frontend repository on Netlify instead.
 
-### Same-origin behavior and local development
+## Security and license
 
-All active frontend API requests are relative: `/api/clearcheck/*`, other
-`/api/*` gates, `/billing/*`, `/risk/*`, and `/health`. There is no browser API
-origin override. Account numbers retain the original browser-side masking
-algorithm before submission; deterministic backend Check IDs and disclosures
-are unchanged. Report access remains server-enforced, never granted by a return
-query. The service worker never intercepts APIs, billing, docs, or credential
-query traffic.
+Tenant identifiers are opaque SHA-256 digests of API keys. Raw keys are never stored in tenant IDs, log lines, or Stripe metadata. Unauthenticated requests in development fall back to the FREE tier, not a privileged tier. Validation diagnostics redact submitted sensitive values.
 
-```bash
-uvicorn cps_backend.main:app --reload  # API plus committed frontend on :8000
-npm run dev --prefix clearcheck_frontend  # optional hot reload on :5173
-```
-
-Vite proxies the relative backend paths to `http://127.0.0.1:8000` in local
-development. In production they remain on the current Render origin, without
-a CORS dependency. Existing CORS settings are retained for older external clients.
-Only known SPA pages and public assets are served: unknown APIs, missing assets,
-private files, and arbitrary paths remain 404s, not the HTML shell.
-
-### Stripe and persistent disk configuration
-
-Consumer Stripe success/cancel/portal returns use validated `PUBLIC_BASE_URL`
-when configured; otherwise they use the current request base URL. Non-request
-service calls can use `RENDER_EXTERNAL_URL` (then localhost for local work).
-For a pinned production origin, set `PUBLIC_BASE_URL` to
-`https://arkheia-cps-10.onrender.com`. Do not set it to ericscott.ai or the old
-Netlify URL. Invalid configured values fail closed rather than creating a
-checkout with an unsafe redirect. The legacy `CPS_FRONTEND_BASE_URL` is not a
-consumer redirect source.
-
-Keep `STRIPE_WEBHOOK_SECRET` set to the signing secret for
-`https://arkheia-cps-10.onrender.com/api/stripe/webhook`. Both
-`/api/clearcheck/webhook` and `/billing/webhook` remain compatibility aliases,
-sharing the same raw-body signature verification. Never paste secrets into source.
-
-`CPS_CLEARCHECK_STORE_PATH` remains configurable, defaulting to
-`data/clearcheck_checks.json`. With the existing Render repository directory and
-persistent disk mount, this resolves to
-`/opt/render/project/src/data/clearcheck_checks.json`. Keep the store on that
-disk and use one process/instance for this JSON-backed store. Frontend static
-files are outside the data directory and cannot expose records through static
-serving. No disk contents are migrated or reset by this frontend consolidation.
-
-Signed, paid one-time `checkout.session.completed` events (and delayed
-`checkout.session.async_payment_succeeded` events) unlock an existing check
-using `metadata.check_id`, falling back to `client_reference_id`. Current
-checkouts carry `purpose=clearcheck_unlock`. Historical marker-free checkouts
-must carry an explicit metadata check ID or a `chk_` client reference and no
-other product/plan marker. Metadata takes precedence; unrelated subscriptions
-and trials do not permanently unlock reports. Duplicate event IDs are no-ops;
-unknown checks or disk failures return 503 so Stripe can retry. This does not
-replay previously failed production events automatically.
-
-## Security notes
-
-- Tenant identifiers are opaque SHA-256 digests of API keys — raw keys are
-  never stored in tenant IDs, log lines, or Stripe metadata.
-- When `CPS_REQUIRE_AUTH` is false (dev mode), unauthenticated requests
-  fall back to the FREE (most restricted) tier — never a privileged one.
-- Sensitive request fields (`vin`, `customer_email`, API keys) are masked
-  before appearing in logs or validation-error responses
-  (see `cps_backend/utils/redaction.py`).
-
-## Setup
-
-See `requirements.txt` for dependencies and `02_render-1.yaml` for the
-Render deployment configuration (service start command:
-`uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT`).
+Proprietary commercial software. Copyright (c) Eric A. Scott / ARKHEIA GROUP. All rights reserved. Public metadata does not grant an open-source license.

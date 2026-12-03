@@ -45,15 +45,20 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     return [v.strip() for v in val.split(",") if v.strip()]
 
 
-# The production frontend origin — always allowed regardless of any
-# formatting quirks in the CPS_ALLOWED_ORIGINS environment variable.
+# Required public storefront origins, even when deployments add extra clients.
 FRONTEND_ORIGIN = "https://fairnes.netlify.app"
+PRODUCTION_FRONTEND_ORIGINS = (
+    "https://ericscott.ai",
+    "https://www.ericscott.ai",
+    FRONTEND_ORIGIN,
+)
 
 
 def _allowed_origins() -> list[str]:
-    origins = _env_list("CPS_ALLOWED_ORIGINS", ["*"])
-    if FRONTEND_ORIGIN not in origins:
-        origins.append(FRONTEND_ORIGIN)
+    origins = _env_list("CPS_ALLOWED_ORIGINS", list(PRODUCTION_FRONTEND_ORIGINS))
+    for origin in PRODUCTION_FRONTEND_ORIGINS:
+        if origin not in origins:
+            origins.append(origin)
     return origins
 
 
