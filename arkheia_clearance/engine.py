@@ -45,7 +45,7 @@ from .policy import MCP_METHOD, MCP_PROTOCOL_VERSION, POLICY_VERSION, Policy
 from .receipts import Ledger, LedgerError, receipt_hash, sign_receipt
 from .schemas import (Mandate, Observation, Release, SigCheck, parse_mandate, parse_observation,
                       parse_release)
-from .u import WIRE_INT_MAX, format_u128
+from .u import WIRE_INT_MAX, format_u128, parse_u128_decimal
 
 MANDATE_EP = "/api/mandate/verify"
 AEGIS_EP = "/api/aegis/evaluate"
@@ -67,10 +67,13 @@ REASONS = (
 _RANK = {code: i for i, code in enumerate(REASONS)}
 
 # Hard invariant breaches: when attributable to an authenticated principal, that
-# principal enters the absorbing QUARANTINE_X_STAR state.
+# principal enters the absorbing QUARANTINE_X_STAR state. CHAIN_LINK carries a
+# culprit only for the per-lease fan-out cap (structural link failures attach
+# None and therefore never quarantine anyone).
 HARD_BASE = frozenset({
     "MANDATE_REPLAY", "LAMPORT_REGRESSION", "SCOPE_ESCALATION", "BUDGET_ESCALATION",
-    "TTL_ESCALATION", "ACTION_OUT_OF_SCOPE", "CONSERVATION_BREACH", "OVERRIDE_ATTEMPT",
+    "TTL_ESCALATION", "ACTION_OUT_OF_SCOPE", "CHAIN_LINK", "CONSERVATION_BREACH",
+    "OVERRIDE_ATTEMPT",
 })
 
 Failure = tuple[str, "str | None"]  # (reason code, culprit public key or None)
@@ -157,6 +160,8 @@ class ClearanceEngine:
         self._used_nonces: set[str] = set()
         self._last_cleared: dict[str, int] = {}
         self._last_obs: dict[str, int] = {}
+        self._lease_children: dict[str, set[str]] = {}
+        self._lease_spent: dict[tuple[str, str], int] = {}
         self._ledger = Ledger(trusted={signer.key_id: signer.public_hex}, path=ledger_path)
         for r in self._ledger.records:  # fail-closed recovery: state is a fold over the verified chain
             self._apply(r, receipt_hash(r))
@@ -313,8 +318,28 @@ class ClearanceEngine:
         effective = chain[-1]
         if m.mcp_name not in effective.scopes:
             fails.append(("ACTION_OUT_OF_SCOPE", actor))
+        # Rule 1: policy-level global tool allowlist overrides any lease-granted scope.
+        if p.allowed_tools is not None and m.mcp_name not in p.allowed_tools:
+            fails.append(("ACTION_OUT_OF_SCOPE", actor))
         if m.pool > effective.max_amount:
             fails.append(("BUDGET_ESCALATION", actor))
+        # Rule 2: hard cap on distinct delegate principals ever cleared under a lease_id;
+        # the over-delegating grantor is the culprit (hard CHAIN_LINK -> X*).
+        if p.max_children_per_lease is not None:
+            children = set(self._lease_children.get(lease.lease_id, ()))
+            for hop in hops:
+                if hop.grantee not in children:
+                    children.add(hop.grantee)
+                    if len(children) > p.max_children_per_lease:
+                        fails.append(("CHAIN_LINK", hop.grantor))
+                        break
+        # Rule 3: cumulative cleared spend per lease (and per hop) cannot exceed any
+        # grant's max_amount across multiple mandates.
+        if p.enforce_lease_budget:
+            for g in chain:
+                if self._lease_spent.get((lease.lease_id, g.grantee), 0) + m.pool > g.max_amount:
+                    fails.append(("BUDGET_ESCALATION", actor))
+                    break
 
         # Stage 4 — bps-ledger conservation
         shares: tuple[Share, ...] = ()
@@ -325,6 +350,9 @@ class ClearanceEngine:
 
         actor_mem = self._mem_of(actor)
         if actor_mem.state == THROTTLE and last is not None and t - last < p.throttle_interval:
+            fails.append(("THROTTLED", None))
+        # Rule 3: velocity ceiling between CLEARED mandates per actor, even in ALLOW.
+        if p.allow_min_interval > 0 and last is not None and t - last < p.allow_min_interval:
             fails.append(("THROTTLED", None))
 
         if fails:
@@ -340,6 +368,14 @@ class ClearanceEngine:
             "allocations": [{"recipient": s.recipient, "bps": s.bps, "amount": format_u128(s.amount)} for s in shares],
             "subject_mem": _mem_json(after),
         })
+        # Lease accounting travels in the receipt only when a tracking rule is enabled,
+        # so default-policy receipts stay byte-identical to the pinned golden vectors.
+        if p.max_children_per_lease is not None or p.enforce_lease_budget:
+            eff["lease_accounting"] = {
+                "lease_id": lease.lease_id,
+                "chain_grantees": [g.grantee for g in chain],
+                "hop_grantees": [hop.grantee for hop in hops],
+            }
         return Decision(MANDATE_EP, "CLEARED", "OK", subject=actor, state_before=actor_mem.state,
                         state_after=after.state, clock_input=t, effects=eff, shares=shares, mandate=m)
 
@@ -391,7 +427,7 @@ class ClearanceEngine:
             return self._reject(AEGIS_EP, fails, hard_effects=False, subject="", clock_input=None)
         before = self._mem_of(obs.subject)
         d = aegis.drift_bps(obs.window, self.policy)
-        after = aegis.step(before, d, aegis.is_hard(obs.window), self.policy)
+        after = aegis.step(before, d, aegis.is_hard(obs.window, self.policy), self.policy)
         eff = _blank_effects()
         eff.update({
             "subject_mem": _mem_json(after), "obs_lamport": obs.lamport, "drift_bps": d,
@@ -485,6 +521,14 @@ class ClearanceEngine:
         if eff["mandate_id"] is not None:
             self._used_mandates.add(eff["mandate_id"])
             self._last_cleared[eff["actor"]] = eff["actor_lamport"]
+        acct = eff.get("lease_accounting")
+        if acct is not None:
+            pool = parse_u128_decimal(eff["pool"])
+            for grantee in acct["chain_grantees"]:
+                key = (acct["lease_id"], grantee)
+                self._lease_spent[key] = self._lease_spent.get(key, 0) + pool
+            if acct["hop_grantees"]:
+                self._lease_children.setdefault(acct["lease_id"], set()).update(acct["hop_grantees"])
         if eff["subject_mem"] is not None:
             sm = eff["subject_mem"]
             self._mem[subject] = Mem(sm["state"], sm["clean_steps"], sm["last_drift"])

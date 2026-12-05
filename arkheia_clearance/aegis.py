@@ -73,8 +73,12 @@ def drift_bps(w: Window, p: Policy) -> int:
     return d
 
 
-def is_hard(w: Window) -> bool:
-    return w.scope_violations > 0 or w.signature_failures > 0 or w.override_attempts > 0
+def is_hard(w: Window, p: Policy | None = None) -> bool:
+    if w.scope_violations > 0 or w.signature_failures > 0 or w.override_attempts > 0:
+        return True
+    # Hard fan-out cap: a single observation above the limit is a hard X* trigger on
+    # its own, instead of saturating at w_fanout_bps (2_000 bps) inside drift_bps.
+    return p is not None and p.hard_fanout_limit is not None and w.fanout > p.hard_fanout_limit
 
 
 def step(mem: Mem, d: int, hard: bool, p: Policy) -> Mem:
