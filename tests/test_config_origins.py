@@ -1,4 +1,4 @@
-"""Exact CORS defaults for both approved storefronts; historical URL config
+"""Exact CORS defaults for all approved frontends; historical URL config
 is retained only for non-payment compatibility, not forced CORS or returns."""
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from cps_backend.config import FRONTEND_ORIGIN, PRODUCTION_FRONTEND_ORIGINS, _allowed_origins, _env_list
+from cps_backend.config import CORS_FRONTEND_ORIGINS, FRONTEND_ORIGIN, _allowed_origins, _env_list
 
 
 @pytest.mark.parametrize("raw", [None, "", " \n\t ", "https://other.example.com"])
@@ -19,7 +19,7 @@ def test_all_official_storefront_origins_are_explicit(raw, monkeypatch):
     else:
         monkeypatch.setenv("CPS_ALLOWED_ORIGINS", raw)
     origins = _allowed_origins()
-    for origin in PRODUCTION_FRONTEND_ORIGINS:
+    for origin in CORS_FRONTEND_ORIGINS:
         assert origins.count(origin) == 1
     assert "*" not in origins
 
@@ -54,6 +54,13 @@ def test_frontend_origin_included_when_env_unset(monkeypatch):
     monkeypatch.delenv("CPS_ALLOWED_ORIGINS", raising=False)
     origins = _allowed_origins()
     assert FRONTEND_ORIGIN in origins
+
+
+def test_all_updated_frontend_origins_are_allowed_once(monkeypatch):
+    monkeypatch.delenv("CPS_ALLOWED_ORIGINS", raising=False)
+    origins = _allowed_origins()
+    assert origins == list(CORS_FRONTEND_ORIGINS)
+    assert all(origins.count(origin) == 1 for origin in CORS_FRONTEND_ORIGINS)
 
 
 @pytest.mark.parametrize(

@@ -47,7 +47,11 @@ def test_live_endpoints(live):
     assert s == 200 and json.loads(body)["state"] == "ALLOW"
     s, _, body = _call(base + "/api/clearance/head", method="GET")
     head = json.loads(body)
-    assert s == 200 and head["head_hash"] == h.e.head_hash and head["length"] == 3
+    assert s == 200
+    assert head["head_hash"] == head["chain_head"] == h.e.head_hash
+    assert head["length"] == head["receipt_count"] == 3
+    assert head["policy_version"] == h.e.policy.policy_version
+    assert head["lamport"] == h.e.clock
     assert _call(base + "/api/mandate/verify", method="GET")[0] == 405
     assert _call(base + "/nope", b"{}")[0] == 404
 
