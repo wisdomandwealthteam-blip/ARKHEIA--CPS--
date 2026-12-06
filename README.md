@@ -29,7 +29,13 @@ Backend responses also carry `X-Robots-Tag: noindex, nofollow`. Robots directive
 
 `GET /health` returns exactly `{"status":"ok"}`. The async handler has no dependencies and performs no database, filesystem, network, or thread-pool work. `HEAD /health` also returns 200. This is process liveness, not a database or third-party readiness check. An external monitor can use it; the endpoint alone does not configure UptimeRobot or guarantee avoidance of restart/cold-start latency.
 
-Production CORS permits only `https://ericscott.ai` and `https://www.ericscott.ai`, even if `CPS_ALLOWED_ORIGINS` contains other valid origins. Remove stale entries from the Render variable; alternatively omit it. Development can configure additional exact origins. CORS is a browser policy, not API authentication.
+Production CORS always permits `https://ericscott.ai` and `https://www.ericscott.ai`, plus exact HTTPS origins listed in the comma-separated `CPS_ALLOWED_ORIGINS` environment variable. For the additional deployments, set:
+
+```text
+CPS_ALLOWED_ORIGINS=https://arkheia-cps-web.onrender.com,https://arkheia-cps-frontend.netlify.app
+```
+
+Omitting the variable permits only the two storefront origins. Remove stale entries: each configured origin is allowed to make credentialed browser requests. Wildcards, HTTP origins in production, and URLs with paths are rejected. CORS is a browser policy, not API authentication; it does not change the approved payment return origins.
 
 ## Public API metadata and endpoints
 

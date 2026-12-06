@@ -44,6 +44,7 @@ For subscription billing, also subscribe to `customer.subscription.created`,
 `customer.subscription.updated`, `customer.subscription.deleted`, and
 `invoice.payment_failed`.
 
-Set `CPS_ALLOWED_ORIGINS` to the deployed frontend origin(s) for production
-CORS. The default is permissive; the built-in production frontend origin is
-always included.
+Set `CPS_ALLOWED_ORIGINS` to a comma-separated list of additional exact HTTPS
+frontend origins for production CORS. The `https://ericscott.ai` and
+`https://www.ericscott.ai` origins are always included; the default permits
+only those two origins.
