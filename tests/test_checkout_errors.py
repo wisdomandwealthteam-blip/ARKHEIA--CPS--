@@ -15,7 +15,7 @@ from cps_backend.config import settings
 from cps_backend.main import app
 from cps_backend.routers import clearcheck as clearcheck_router
 from cps_backend.services import clearcheck_store, stripe_service
-from tests.payment_helpers import new_owner, fake_checkout
+from tests.payment_helpers import new_owner, fake_checkout, bind_purchase, paid_session
 
 
 CHECKOUT = "/api/clearcheck/checkout"
@@ -209,7 +209,8 @@ def test_report_accepts_encoded_separator_for_dot_segment_ids(client, check_id):
 
 
 def test_unlocked_check_is_400_without_sdk_call(client, stripe_create, saved_check):
-    assert clearcheck_store.mark_unlocked(saved_check, "evt_checkout_test") == clearcheck_store.UNLOCKED
+    purchase = bind_purchase(client.owner_id, saved_check)
+    assert clearcheck_store.fulfill_purchase(paid_session(purchase), "evt_checkout_test", None, False) == clearcheck_store.UNLOCKED
     response = client.post(CHECKOUT, json={"check_id": saved_check})
     assert_error(response, 400, "check_already_unlocked")
     stripe_create.assert_not_called()

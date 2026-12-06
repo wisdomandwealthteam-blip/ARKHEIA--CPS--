@@ -8,12 +8,12 @@ A deterministic pre-execution agent gate providing Mandate verification and Aegi
 
 ## Production architecture
 
-The public ClearCheck™ / ARKHEIA DVE™ storefront is a static Netlify deployment, intended at `fairnes.netlify.app` and mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
+The public ClearCheck™ / ARKHEIA DVE™ storefront is a separate static Netlify deployment mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
 
 `https://arkheia-cps-10.onrender.com` is the API-only Render service. Its start command remains:
 
 ```sh
-uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT
+uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT --no-access-log
 ```
 
 It does not mount the historical consumer frontend, serve marketing HTML, or run an SSR frontend. Requests for the old frontend paths and assets return JSON 404 responses. FastAPI's interactive `/docs` and `/redoc` remain developer API documentation, not public marketing pages.
@@ -29,7 +29,7 @@ Backend responses also carry `X-Robots-Tag: noindex, nofollow`. Robots directive
 
 `GET /health` returns exactly `{"status":"ok"}`. The async handler has no dependencies and performs no database, filesystem, network, or thread-pool work. `HEAD /health` also returns 200. This is process liveness, not a database or third-party readiness check. An external monitor can use it; the endpoint alone does not configure UptimeRobot or guarantee avoidance of restart/cold-start latency.
 
-CORS always explicitly includes `https://ericscott.ai`, `https://www.ericscott.ai`, and `https://fairnes.netlify.app`. The default is this explicit list, not a wildcard. Additional origins can be supplied through comma-separated `CPS_ALLOWED_ORIGINS`; required storefront origins remain present.
+Production CORS permits only `https://ericscott.ai` and `https://www.ericscott.ai`, even if `CPS_ALLOWED_ORIGINS` contains other valid origins. Remove stale entries from the Render variable; alternatively omit it. Development can configure additional exact origins. CORS is a browser policy, not API authentication.
 
 ## Public API metadata and endpoints
 
@@ -62,7 +62,9 @@ python -m pytest -q
 uvicorn cps_backend.main:app --reload
 ```
 
-The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. Update and deploy the standalone frontend repository on Netlify instead.
+The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. The historical ClearCheck frontend does not implement the current owner-capability contract and must not be deployed for payments. Update and deploy the standalone frontend repository on Netlify instead.
+
+Before deploying the session-free trial return, coordinate the standalone storefront: it must retain the browser owner capability, query owner-authenticated trial status without a session ID, and treat the return as pending until the server confirms payment. Review its SPA rewrites separately: API and webhook paths must not fall through to the SPA, and direct application paths must resolve on both approved storefront domains. This repository does not contain that deployment's rewrite configuration.
 
 ## Security and license
 

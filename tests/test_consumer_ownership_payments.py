@@ -176,6 +176,67 @@ def test_paid_purchase_orders_and_restart_are_owner_bound(client):
     assert Path(settings.clearcheck_store_path).read_bytes() == before
 
 
+def test_stale_owned_unlock_cannot_grant_access_and_real_payment_repairs_it(client):
+    headers = owner_headers(client)
+    check = preview(client, headers)
+    path = Path(settings.clearcheck_store_path)
+    data = json.loads(path.read_text())
+    data["checks"][check].update(unlocked=True, unlock_event_id="evt_stale")
+    path.write_text(json.dumps(data))
+
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 402
+    response = client.post(BASE + "/preview", headers=headers, json=preview_payload())
+    assert response.json()["unlock_required"] is True
+    purchase = checkout(client, headers, check)
+    assert webhook(client, purchase).status_code == 200
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 200
+
+
+def test_paid_order_without_matching_processed_event_cannot_unlock(client):
+    headers = owner_headers(client)
+    check = preview(client, headers)
+    purchase = checkout(client, headers, check)
+    assert webhook(client, purchase).status_code == 200
+    path = Path(settings.clearcheck_store_path)
+    data = json.loads(path.read_text())
+    del data["processed_events"]["evt_owned_local"]
+    path.write_text(json.dumps(data))
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 402
+
+
+@pytest.mark.parametrize("damage", ["event", "expiry"])
+def test_stale_trial_cannot_grant_report_access(client, damage):
+    headers = owner_headers(client)
+    check = preview(client, headers)
+    purchase = checkout(client, headers, plan="trial_7d")
+    assert webhook(client, purchase).status_code == 200
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 200
+    path = Path(settings.clearcheck_store_path)
+    data = json.loads(path.read_text())
+    if damage == "event":
+        del data["processed_events"]["evt_owned_local"]
+    else:
+        data["trials"][purchase["session_id"]]["trial_expires_at"] += 86400
+    path.write_text(json.dumps(data))
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 402
+    assert client.get(BASE + "/trial/status", headers=headers).json()["trial_active"] is False
+
+
+def test_revocation_overrides_stale_active_trial_without_hiding_portal(client):
+    headers = owner_headers(client)
+    owner = owner_from(headers)
+    check = preview(client, headers)
+    purchase = paid_trial(owner)
+    path = Path(settings.clearcheck_store_path)
+    data = json.loads(path.read_text())
+    data["revoked_subscriptions"]["sub_localTest"] = True
+    path.write_text(json.dumps(data))
+    assert client.get(BASE + "/report/" + check, headers=headers).status_code == 402
+    assert client.get(BASE + "/trial/status", headers=headers).json()["trial_active"] is False
+    assert client.post(BASE + "/trial/portal", headers=headers, json={}).status_code == 200
+    assert store.get_owned_trial(purchase["session_id"], owner)["status"] == "canceled"
+
+
 @pytest.mark.parametrize("updates", [
     {"amount_total": 1}, {"amount_total": True}, {"amount_total": 999.0}, {"amount_total": None},
     {"currency": "eur"}, {"currency": "USD"}, {"currency": None},

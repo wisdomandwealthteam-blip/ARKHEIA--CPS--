@@ -335,7 +335,7 @@ def create_clearcheck_trial_checkout_session(
     if check_id is not None:
         metadata["check_id"] = check_id
     params: dict[str, Any] = {
-        "success_url": f"{base_url}?trial=active&session_id={{CHECKOUT_SESSION_ID}}",
+        "success_url": f"{base_url}?trial=active",
         "cancel_url": f"{base_url}?trial=canceled",
         "customer_email": customer_email,
         "metadata": metadata,

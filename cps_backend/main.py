@@ -282,6 +282,40 @@ class _BoundedBodies:
 fastapi_app.add_middleware(_BoundedBodies)
 
 
+class _BoundedConsumerReads:
+    """Bound public receipt and owner-record reads before worker dispatch."""
+
+    def __init__(self, app):
+        self.app = app
+        self.admission = Admission(capacity=128, refill_per_second=32, concurrency=16)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if (scope["type"] != "http" or scope["method"] != "GET"
+                or not (path.startswith("/api/clearcheck/report/")
+                        or path in {"/api/clearcheck/trial/status", "/api/clearcheck/orders",
+                                    "/v1/public-keys"})):
+            return await self.app(scope, receive, send)
+        rejected = self.admission.acquire(rate_limit=settings.is_production)
+        if rejected is not None:
+            request_id = str(uuid.uuid4())
+            response = JSONResponse(
+                {"error": "request_rejected", "detail": "Request could not be accepted.",
+                 "request_id": request_id},
+                status_code=429 if rejected == "rate_limited" else 503,
+                headers={"X-Request-ID": request_id, "Cache-Control": "no-store",
+                         "X-Robots-Tag": "noindex, nofollow", "Retry-After": "1"},
+            )
+            return await response(scope, receive, send)
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            self.admission.release()
+
+
+fastapi_app.add_middleware(_BoundedConsumerReads)
+
+
 class _CORSApplication(CORSMiddleware):
     """Outermost ASGI CORS wrapper with access to FastAPI's usual API."""
 
