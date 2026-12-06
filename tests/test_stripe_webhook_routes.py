@@ -16,11 +16,13 @@ from fastapi.testclient import TestClient
 from cps_backend.config import settings
 from cps_backend.main import app
 from cps_backend.services import billing_store, clearcheck_store
+from tests.payment_helpers import new_owner, bind_purchase, paid_session, purchase_metadata, SESSION_ID
 
 
 WEBHOOK_PATHS = ("/api/stripe/webhook", "/api/clearcheck/webhook", "/billing/webhook")
 WEBHOOK_SECRET = "whsec_local_route_test_only"
 CHECK_ID = "chk_webhook_route"
+ROUTE_SESSION_ID = "cs_test_route0123456789abcdef012345"
 client = TestClient(app, raise_server_exceptions=False)
 
 
@@ -37,7 +39,11 @@ def isolated_settings(tmp_path):
     originals = {name: getattr(settings, name) for name in updates}
     for name, value in updates.items():
         object.__setattr__(settings, name, value)
+    global OWNER
+    token, OWNER = new_owner()
+    client.headers["Authorization"] = "Bearer " + token
     yield
+    client.headers.pop("Authorization", None)
     for name, value in originals.items():
         object.__setattr__(settings, name, value)
 
@@ -48,14 +54,18 @@ def webhook_path(request):
 
 
 def save_check(check_id=CHECK_ID):
-    clearcheck_store.save_check({"check_id": check_id, "findings": [], "findings_count": 0})
+    clearcheck_store.save_check({"check_id": check_id, "owner_id": OWNER, "findings": [], "findings_count": 0})
+    if check_id == CHECK_ID:
+        bind_purchase(OWNER, check_id, session_id=ROUTE_SESSION_ID)
 
 
 def event_payload(*, metadata=None, event_type="checkout.session.completed", **session_updates):
     if metadata is None:
-        metadata = {"purpose": "clearcheck_unlock", "check_id": CHECK_ID}
+        metadata = purchase_metadata(OWNER, CHECK_ID)
     session = {
-        "id": "cs_test_route",
+        "id": ROUTE_SESSION_ID,
+        "amount_total": 999, "currency": "usd", "livemode": False,
+        "client_reference_id": CHECK_ID,
         "object": "checkout.session",
         "mode": "payment",
         "payment_status": "paid",
@@ -66,7 +76,7 @@ def event_payload(*, metadata=None, event_type="checkout.session.completed", **s
         "id": "evt_webhook_route",
         "object": "event",
         "type": event_type,
-        "created": int(time.time()),
+        "created": int(time.time()), "livemode": False,
         "data": {"object": session},
     }).encode()
 
@@ -108,34 +118,35 @@ def test_signed_completed_unlocks_persistent_report_without_api_key(webhook_path
     ({"check_id": CHECK_ID}, None),
     ({}, CHECK_ID),
 ])
-def test_metadata_and_client_reference_fallback(webhook_path, metadata, reference):
+def test_missing_binding_metadata_is_noop(webhook_path, metadata, reference):
     save_check()
-    assert send(webhook_path, event_payload(metadata=metadata, client_reference_id=reference)).status_code == 200
-    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is True
+    expected = 400 if metadata.get("check_id") == "" else 200
+    assert send(webhook_path, event_payload(metadata=metadata, client_reference_id=reference)).status_code == expected
+    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is False
 
 
-def test_null_metadata_can_use_clearcheck_client_reference(webhook_path):
+def test_null_metadata_never_uses_legacy_client_reference(webhook_path):
     save_check()
     payload = json.loads(event_payload())
     payload["data"]["object"]["metadata"] = None
     payload["data"]["object"]["client_reference_id"] = CHECK_ID
     assert send(webhook_path, json.dumps(payload).encode()).status_code == 200
-    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is True
+    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is False
 
 
-def test_metadata_takes_precedence_without_unlocking_another_reference(webhook_path):
+def test_conflicting_metadata_and_reference_never_unlock(webhook_path):
     save_check()
     save_check("chk_other")
     assert send(webhook_path, event_payload(client_reference_id="chk_other")).status_code == 200
-    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is True
+    assert clearcheck_store.get_check(CHECK_ID)["unlocked"] is False
     assert clearcheck_store.get_check("chk_other")["unlocked"] is False
 
 
-def test_exact_legacy_metadata_identifier_is_not_normalized(webhook_path):
+def test_unbound_legacy_metadata_identifier_is_never_fulfilled(webhook_path):
     check_id = "legacy check/with spaces"
     save_check(check_id)
     assert send(webhook_path, event_payload(metadata={"check_id": check_id})).status_code == 200
-    assert clearcheck_store.get_check(check_id)["unlocked"] is True
+    assert clearcheck_store.get_check(check_id)["unlocked"] is False
 
 
 @pytest.mark.parametrize("bad_id", [[], {}, 123, True, " \t\n"])
@@ -265,16 +276,14 @@ def test_same_event_across_all_aliases_is_a_persistent_noop():
 
 def test_paid_trial_still_creates_only_finite_trial_entitlement(webhook_path):
     save_check()
-    session_id = "cs_test_0123456789abcdef0123456789abcdef"
-    payload = event_payload(
-        metadata={"plan": "trial_7d", "product": "clearcheck_gate", "check_id": CHECK_ID},
-        client_reference_id=CHECK_ID, id=session_id, customer="cus_local_test",
-        amount_total=100, currency="usd",
-    )
+    p = bind_purchase(OWNER, CHECK_ID, session_id=SESSION_ID, trial=True, order_id="ord_trial_route")
+    payload = event_payload(**paid_session(p))
     assert send(webhook_path, payload).status_code == 200
-    assert billing_store.get_trial(session_id).is_active()
+    trial = clearcheck_store.get_owned_trial(SESSION_ID, OWNER)
+    assert trial["status"] == "trial_active"
+    assert trial["trial_expires_at"] > int(time.time())
     assert not clearcheck_store.get_check(CHECK_ID)["unlocked"]
-    assert client.get(f"/api/clearcheck/report/{CHECK_ID}").status_code == 402
+    assert client.get(f"/api/clearcheck/report/{CHECK_ID}").status_code == 200
 
 
 @pytest.mark.parametrize("payload", [b"{}", b"[]", b"null", b"{", b"\xff"])

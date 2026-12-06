@@ -18,12 +18,13 @@ any code path needing to know that happened.
 from __future__ import annotations
 
 import hashlib
+import hmac
 from dataclasses import dataclass
 
 from fastapi import Header, HTTPException, status
 
-from cps_backend.config import settings
-from cps_backend.services.billing_store import effective_tier
+from cps_backend.config import DEVELOPMENT_API_KEY, settings
+from cps_backend.services.billing_store import BillingStoreError, effective_tier
 from cps_backend.services.tiers import Tier
 
 
@@ -57,15 +58,26 @@ def resolve_api_key(api_key: str) -> ApiKeyContext:
     wiring to a real key store; everything else depends only on this
     function's return type, not its implementation.
     """
-    if api_key not in settings.valid_api_keys:
+    # The Render marker is authoritative even if CPS_REQUIRE_AUTH was false
+    # in an older deployment. Never accept the repository's public dev key.
+    production = settings.is_production
+    if (not isinstance(api_key, str) or not api_key or len(api_key) > 512
+            or (production and (api_key == DEVELOPMENT_API_KEY or len(api_key) < 32))
+            or not any(hmac.compare_digest(api_key.encode(), k.encode())
+                       for k in settings.valid_api_keys if isinstance(k, str) and k)):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or unrecognized API key.",
         )
     tenant_id = tenant_id_for_key(api_key)
+    try:
+        tier = effective_tier(tenant_id)
+    except BillingStoreError:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Billing is temporarily unavailable.") from None
     return ApiKeyContext(
         key=api_key,
-        tier=effective_tier(tenant_id),
+        tier=tier,
         tenant_id=tenant_id,
     )
 
@@ -79,7 +91,7 @@ async def get_api_key_context(
     unauthenticated caller must never receive elevated access just
     because auth is disabled. If auth IS required, a missing or invalid
     key raises 401."""
-    if not settings.require_auth:
+    if not settings.require_auth and not settings.is_production:
         if x_api_key is None:
             return ApiKeyContext(key="dev-mode", tier=Tier.FREE, tenant_id="dev")
         return resolve_api_key(x_api_key)

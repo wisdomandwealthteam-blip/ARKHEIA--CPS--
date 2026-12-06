@@ -5,11 +5,11 @@ services:
     plan: starter
     region: oregon
 
-    # static/clearcheck is committed; rebuild via clearcheck_frontend before push.
-    # The Python process serves the UI and API on the same origin.
+    # API-only service. The storefront is deployed separately to ericscott.ai.
     buildCommand: pip install -r requirements.txt
 
-    startCommand: uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT --no-access-log
+    healthCheckPath: /health
 
     autoDeploy: true
 
@@ -22,11 +22,13 @@ services:
 
     envVars:
       - key: PYTHON_VERSION
-        value: 3.12.0
+        value: 3.13.18
       - key: CPS_ENV
         value: production
       - key: CPS_REQUIRE_AUTH
         value: "true"
+      # Optional enterprise/server clients only, never a browser credential.
+      # Omit if unused (enterprise APIs return 401); explicit blanks are invalid.
       - key: CPS_API_KEYS
         sync: false
       - key: CPS_ALLOWED_ORIGINS
@@ -45,8 +47,9 @@ services:
         sync: false
       - key: STRIPE_PRICE_ID_ENTERPRISE
         sync: false
-      # Optional PUBLIC_BASE_URL can pin this service's public origin. If unset,
-      # consumer Stripe returns use the request base URL (never ericscott.ai).
+      # Production callbacks are approved HTTPS storefront origins, never Host.
+      - key: PUBLIC_BASE_URL
+        value: https://ericscott.ai
       # CPS_FRONTEND_BASE_URL below is retained as historical configuration only.
       - key: CPS_FRONTEND_BASE_URL
         sync: false

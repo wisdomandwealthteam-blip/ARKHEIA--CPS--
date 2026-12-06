@@ -1,9 +1,12 @@
-fastapi>=0.111.0
-uvicorn[standard]>=0.30.0
-pydantic>=2.7.0
+# Tested production/security baseline, verified 2026-12-05.
+-c constraints.txt
+fastapi==0.165.2
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
 stripe==17.1.0
 -e ./vendor/arkheia-receipts/python
-cryptography>=41
-pytest>=7
-httpx>=0.27
-jsonschema>=4.18
+cryptography==51.0.1
+pytest==9.2.0
+httpx==0.29.0
+jsonschema==4.26.0

@@ -427,7 +427,7 @@ def test_invalid_live_telemetry_is_unavailable_not_fabricated(field, value):
 
 def test_existing_unconfigured_endpoint_contracts_remain_opaque(client):
     for path in ("/api/mandate/verify", "/api/aegis/evaluate", "/api/clearance/head"):
-        r = client.get(path) if path.endswith("head") else client.post(path, content=b"{}")
+        r = client.get(path) if path.endswith("head") else client.post(path, content=b"{}", headers={"Content-Type": "application/json"})
         assert r.status_code == 503 and r.content == UNAVAILABLE
         assert r.headers["cache-control"] == "no-store"
 

@@ -115,6 +115,8 @@ class Response:
 
 def _keyset(name: str, keys: Iterable[str]) -> frozenset[str]:
     out = frozenset(keys)
+    if len(out) > 256:
+        raise ValueError(f"{name}: at most 256 configured trust keys")
     for k in out:
         try:
             wire.hexstr(k, 32)
@@ -134,6 +136,7 @@ class ClearanceEngine:
         release_authorities: Iterable[str],
         policy: Policy | None = None,
         ledger_path=None,
+        trusted_ingress_required: bool = False,
     ) -> None:
         self.policy = (policy or Policy()).validate()
         if type(audit_key) is not bytes or len(audit_key) < 32:
@@ -165,6 +168,13 @@ class ClearanceEngine:
         self._ledger = Ledger(trusted={signer.key_id: signer.public_hex}, path=ledger_path)
         for r in self._ledger.records:  # fail-closed recovery: state is a fold over the verified chain
             self._apply(r, receipt_hash(r))
+        # Default constructor is the offline deterministic kernel used by the
+        # independently pinned vectors and isolated demos. Environment bootstrap
+        # always enables this defense; network services also enforce pretrust.
+        self._production_ingress = None
+        if trusted_ingress_required:
+            from .ingress import TrustedIngress
+            self._production_ingress = TrustedIngress(self)
 
     # ------------------------------------------------------------------ read-only views
     @property
@@ -204,6 +214,15 @@ class ClearanceEngine:
     def quarantine_receipt_hash(self, subject: str) -> str | None:
         return self._qhash.get(subject)
 
+    def is_enrolled_actor(self, public_key: str) -> bool:
+        """A prior CUSTOS-authenticated clearance, derived on ledger replay.
+
+        Used only to attribute signed override attempts at trusted ingress;
+        this never grants HUMAN_RELEASE or execution authority.
+        """
+        with self._lock:
+            return public_key in self._last_cleared
+
     def _mem_of(self, subject: str) -> Mem:
         return self._mem.get(subject, Mem())
 
@@ -219,6 +238,12 @@ class ClearanceEngine:
         if type(raw) is not bytes:
             raw = b""
         hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        if self._production_ingress is not None:
+            identity, reason = self._production_ingress.authenticate(endpoint, raw)
+            if identity is None:
+                payload = self._production_ingress.reject(endpoint, raw, reason)
+                h = wire.parse_body(payload)["receipt_hash"]
+                return Response(403, payload, h)
         with self._lock:
             request_hash = wire.sha256_hex(raw)
             try:

@@ -76,6 +76,9 @@ def _env(tmp_path, world, **over):
 def test_bootstrap_from_env(tmp_path, world):
     e = engine_from_env(_env(tmp_path, world))
     assert e.verify_mandate(b"{}").status == 403
+    assert not (tmp_path / "ledger" / "chain.jsonl").exists()
+    actor = world.agent("bootstrap")
+    assert e.verify_mandate(A.to_bytes(world.mandate(actor, world.lease(actor, issued=0), t=1, tag="bootstrap"))).status == 200
     assert (tmp_path / "ledger" / "chain.jsonl").exists()
 
 
@@ -100,3 +103,28 @@ def test_bootstrap_rejects_bad_key_material(tmp_path, world):
     (tmp_path / "audit").write_text("22" * 8)
     with pytest.raises(ConfigError):
         engine_from_env(env)
+
+
+def test_sidecar_oversized_input_cannot_grow_authority(live):
+    h, base = live
+    before = h.e.head_snapshot()
+    status, _, _ = _call(base + "/api/mandate/verify", b"x" * 65537)
+    assert status == 413 and h.e.head_snapshot() == before
+
+
+def test_sidecar_slow_body_has_finite_timeout_without_authority_mutation(h, monkeypatch):
+    import socket
+    import arkheia_clearance.server as server
+    monkeypatch.setattr(server, "BODY_TIMEOUT_SECONDS", 1)
+    srv = server.build_server(ClearanceService(h.e, 0), "127.0.0.1", 0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(srv.server_address, timeout=3) as client:
+            client.sendall(b"POST /api/mandate/verify HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nContent-Type: application/json\r\n\r\n{")
+            response = client.recv(4096)
+            assert b" 408 " in response
+        assert h.e.clock == 0 and h.e.records() == []
+    finally:
+        srv.shutdown()
+        srv.server_close()

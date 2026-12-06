@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from arkheia_clearance import wire
+from arkheia_clearance import ingress
 from arkheia_clearance.service import ClearanceService, ConfigError, engine_from_env, floor_ns_from_env
 from cps_backend.services import clearance_demo
 from cps_backend.utils.logging_setup import logger
@@ -20,6 +21,8 @@ from cps_backend.utils.logging_setup import logger
 router = APIRouter(tags=["clearance"])
 _service: ClearanceService | None = None
 _service_lock = threading.Lock()
+admission = ingress.Admission()
+head_admission = ingress.Admission(capacity=128, refill_per_second=32, concurrency=4)
 
 
 def get_service() -> ClearanceService:
@@ -46,13 +49,50 @@ def _service_dispatch(method: str, path: str, body: bytes, headers: dict[str, st
 
 
 async def _dispatch(request: Request, method: str) -> Response:
-    # Do not let Pydantic coerce signed bytes (floats, duplicate keys, bools).
-    body = await request.body() if method == "POST" else b""
-    headers = {k.lower(): v for k, v in request.headers.items()}
-    status, out_headers, payload = await run_in_threadpool(
-        _service_dispatch, method, request.url.path, body, headers)
-    return Response(content=payload, status_code=status,
-                    headers={k: v for k, v in out_headers if k.lower() != "content-type"},
+    # Public head stays credential-free and read-only. POST admission happens
+    # before reading any stream or queueing crypto/threadpool work.
+    gate = head_admission if method == "GET" else admission
+    rejected = gate.acquire()
+    if rejected is not None:
+        return _ingress_error(429 if rejected == "rate_limited" else 503, retry=True)
+    try:
+        body = bytearray()
+        if method == "POST":
+            content_types = request.headers.getlist("content-type")
+            if (len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower()
+                    != "application/json"):
+                return _ingress_error(415)
+            lengths = request.headers.getlist("content-length")
+            if lengths:
+                if len(lengths) != 1 or not lengths[0] or any(c not in "0123456789" for c in lengths[0]):
+                    return _ingress_error(400)
+                normalized = lengths[0].lstrip("0") or "0"
+                if len(normalized) > 5 or int(normalized) > ingress.MAX_BODY_BYTES:
+                    return _ingress_error(413)
+            try:
+                async with asyncio.timeout(ingress.BODY_TIMEOUT_SECONDS):
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > ingress.MAX_BODY_BYTES:
+                            return _ingress_error(413)
+                        body.extend(chunk)
+            except TimeoutError:
+                return _ingress_error(408)
+            except Exception:
+                return _ingress_error(400)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        status, out_headers, payload = await run_in_threadpool(
+            _service_dispatch, method, request.url.path, bytes(body), headers)
+        return Response(content=payload, status_code=status,
+                        headers={k: v for k, v in out_headers if k.lower() != "content-type"},
+                        media_type="application/json")
+    finally:
+        gate.release()
+
+
+def _ingress_error(status: int, *, retry: bool = False) -> Response:
+    from arkheia_clearance.service import UNAVAILABLE
+    return Response(content=UNAVAILABLE, status_code=status,
+                    headers={"Cache-Control": "no-store", **({"Retry-After": "1"} if retry else {})},
                     media_type="application/json")
 
 

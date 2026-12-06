@@ -8,7 +8,7 @@ import pytest
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
-from cps_backend.config import FRONTEND_ORIGIN
+from cps_backend.config import FRONTEND_ORIGIN, settings
 from cps_backend.main import _CORSApplication, app, fastapi_app
 from cps_backend.routers import clearcheck
 
@@ -17,11 +17,18 @@ ORIGIN = FRONTEND_ORIGIN
 
 
 @pytest.fixture
-def client():
+def client(tmp_path):
     # Explicitly keep raise_server_exceptions=True: a handled 500 should not
     # propagate to an ASGI server and trigger raw exception logging.
-    with TestClient(app, raise_server_exceptions=True) as test_client:
-        yield test_client
+    old = settings.clearcheck_store_path
+    object.__setattr__(settings, "clearcheck_store_path", str(tmp_path / "consumer.json"))
+    try:
+        token = clearcheck.clearcheck_store.create_owner()
+        with TestClient(app, raise_server_exceptions=True) as test_client:
+            test_client.headers["Authorization"] = f"Bearer {token}"
+            yield test_client
+    finally:
+        object.__setattr__(settings, "clearcheck_store_path", old)
 
 
 def _assert_cors(response):
@@ -88,19 +95,10 @@ def test_disallowed_origin_is_not_granted_cors():
     assert "access-control-allow-origin" not in preflight.headers
 
 
-def test_wildcard_credentials_still_returns_an_explicit_origin():
-    wildcard = _CORSApplication(
-        fastapi_app,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["X-Request-ID"],
-    )
-    with TestClient(wildcard) as wildcard_client:
-        response = wildcard_client.get("/health", headers={"Origin": ORIGIN})
-    _assert_cors(response)
-    assert "origin" in response.headers["vary"].lower()
+def test_wildcard_credentials_are_rejected_not_reflected():
+    with pytest.raises(ValueError, match="Wildcard"):
+        _CORSApplication(fastapi_app, allow_origins=["*"], allow_credentials=True,
+                         allow_methods=["*"], allow_headers=["*"])
 
 
 def test_unhandled_500_has_cors_and_matching_id_without_provider_details(
@@ -108,7 +106,7 @@ def test_unhandled_500_has_cors_and_matching_id_without_provider_details(
 ):
     secret = "sk_test_private_and_person@example.test"
 
-    def fail(_check_id):
+    def fail(*_args):
         raise RuntimeError(f"provider returned private information {secret}")
 
     monkeypatch.setattr(clearcheck.clearcheck_store, "get_check", fail)
@@ -157,8 +155,11 @@ def test_checkout_validation_is_400_and_request_ids_match(client, payload):
     assert body["request_id"] == request_id
     assert "private-check-id" not in response.text
     assert "private-whole-body" not in response.text
-    if isinstance(payload, dict):
+    if isinstance(payload, dict) and payload.get("check_id") is not None:
         assert "check_id" in body["detail"]
+    elif isinstance(payload, dict):
+        # Missing/null single-report IDs fail the plan-specific model predicate.
+        assert "body" in body["detail"] and "value_error" in body["detail"]
 
 
 @pytest.mark.parametrize("content", ["null", '{"check_id":"PRIVATE-BROKEN-JSON"'])

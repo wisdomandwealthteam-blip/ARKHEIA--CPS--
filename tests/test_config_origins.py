@@ -1,5 +1,5 @@
-"""Tests for CPS_ALLOWED_ORIGINS parsing and the always-allowed frontend
-origin (https://fairnes.netlify.app)."""
+"""Exact CORS defaults for both approved storefronts; historical URL config
+is retained only for non-payment compatibility, not forced CORS or returns."""
 from __future__ import annotations
 
 import json

@@ -190,17 +190,19 @@ class LiveCampaign:
         assert rec["signature"]["algorithm"] == "Ed25519"
         assert rec["policy_version"] == self.policy.policy_version
 
-    def post(self, endpoint: str, obj: Any, label: str, *, expected=200) -> dict:
+    def post(self, endpoint: str, obj: Any, label: str, *, expected=200, allow_admission=False) -> dict:
         raw = obj if isinstance(obj, bytes) else A.to_bytes(obj)
         start = time.perf_counter_ns()
         r = self.client.post(endpoint, content=raw, headers={"Content-Type": "application/json"})
         elapsed = time.perf_counter_ns() - start
-        assert r.status_code == expected, (label, r.status_code, r.text)
+        assert r.status_code in ({403, 429, 503} if allow_admission else {expected}), (label, r.status_code, r.text)
         assert r.headers["cache-control"] == "no-store"
         body = r.json()
-        if expected == 403:
+        if r.status_code == 403:
             assert REJECTION_RE.fullmatch(r.content), (label, r.text)
             assert elapsed >= self.floor_ms * 1_000_000, (label, elapsed)
+        elif allow_admission:
+            assert body["decision"] == "REJECTED" and body["receipt_hash"] is None
         else:
             self.verify_receipt(body["receipt"])
             assert receipt_hash(body["receipt"]) == body["receipt_hash"]
@@ -223,8 +225,14 @@ class LiveCampaign:
                               evidence_digest=hashlib.sha256(b"local-test-invariant-evidence").hexdigest(),
                               passed=passed, policy_version=policy or self.policy.policy_version)
 
-    def reject(self, obj: dict, label: str, reason: str, *, endpoint=MANDATE_EP) -> dict:
+    def reject(self, obj: dict, label: str, reason: str, *, endpoint=MANDATE_EP, untrusted=False) -> dict:
+        before = self.head() if untrusted else None
         body = self.post(endpoint, obj, label, expected=403)
+        if untrusted:
+            assert self.head() == before, "untrusted rejection must not tick or append authority"
+            assert not any(receipt_hash(r) == body["receipt_hash"] for r in self.records())
+            # Internal reason is deliberately inaccessible over the public API.
+            return {"decision_core": {"effects": {"quarantined": []}}, "audit_domain": "ingress"}
         rec = self.last_record(body)
         assert decode_reason(rec, self.audit) == reason, (label, decode_reason(rec, self.audit))
         return rec
@@ -234,12 +242,15 @@ class LiveCampaign:
         self.say("LIVE MOCK SWARM: cps_backend.main:app; real loopback HTTP; dedicated random Ed25519 keys")
         self.say(f"Policy {self.policy.policy_version}; latency floor {self.floor_ms} ms; single Uvicorn worker")
         # Legacy routes remain live. Stripe is deliberately unconfigured: no provider calls/payments.
+        session = self.client.post("/api/clearcheck/session", json={})
+        assert session.status_code == 201
+        owner_headers = {"Authorization": "Bearer " + session.json()["owner_token"]}
         legacy = self.client.post("/api/clearcheck/preview", json={
             "consumer_name": "Mock Consumer", "jurisdiction": "US-CA", "report_date": "2026-11-01", "accounts": [{
                 "account_number": "MOCK-1234", "creditor_name": "Mock Bank", "status": "open", "date_opened": "2020-01-01",
-                "reported_balance": 100}]})
+                "reported_balance": 100}]}, headers=owner_headers)
         assert legacy.status_code == 200, legacy.text
-        assert self.client.get("/api/clearcheck/report/" + legacy.json()["check_id"]).status_code == 402
+        assert self.client.get("/api/clearcheck/report/" + legacy.json()["check_id"], headers=owner_headers).status_code == 402
         assert self.client.post("/billing/webhook", content=b"{}").status_code == 503
         assert self.client.get("/v1/public-keys").status_code == 503
         self.say("PASS legacy health / ClearCheck preview+locked report / Stripe fail-closed / DVE verify-only routes")
@@ -294,7 +305,7 @@ class LiveCampaign:
         self.reject(self.release(main, qhash, passed=False), "failed-invariant-release", "INVARIANT_CHECK_FAILED", endpoint=AEGIS_EP)
         tampered = self.release(main, qhash)
         tampered["approvals"][0]["sig"] = "00" * 64
-        self.reject(tampered, "invalid-release-signature", "APPROVAL_SIG", endpoint=AEGIS_EP)
+        self.reject(tampered, "invalid-release-signature", "APPROVAL_SIG", endpoint=AEGIS_EP, untrusted=True)
         self.observe(main, "still-absorbed-after-bad-releases", state=X_STAR)
         rel = self.release(main, qhash)
         body = self.post(AEGIS_EP, rel, "authorized-human-release")
@@ -341,32 +352,36 @@ class LiveCampaign:
         victim_lease = self.lease(victim)
         invalid = self.mandate(victim, victim_lease)
         invalid["sig"] = "00" * 64
-        rec = self.reject(invalid, "unauthenticated-invalid-signature", "REQUEST_SIG")
+        rec = self.reject(invalid, "unauthenticated-invalid-signature", "REQUEST_SIG", untrusted=True)
         assert rec["decision_core"]["effects"]["quarantined"] == []
         self.observe(victim, "no-spoofed-quarantine", state=ALLOW)
         self.observe(victim, "trusted-signature-failure", state=X_STAR, signature_failures=1)
         self.reject(self.mandate(victim, victim_lease), "signature-failure-absorbed", "SUBJECT_QUARANTINED")
         self.say("PASS invalid signature => opaque 403; no spoofed identity quarantine; signed trusted signature-failure => immediate X*")
 
-        start_length = self.head()["length"]
+        before_burst = self.head()
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, burst_size)) as pool:
             tasks = [pool.submit(self.post, MANDATE_EP if i % 2 == 0 else AEGIS_EP,
-                                 b"{}", f"concurrent-garbage-{i}", expected=403) for i in range(burst_size)]
+                                 b"{}", f"concurrent-garbage-{i}", expected=403, allow_admission=True) for i in range(burst_size)]
             for task in tasks:
                 task.result()
-        assert self.head()["length"] == start_length + burst_size
+        assert self.head() == before_burst
         self.observe(victim, "still-absorbed-after-concurrent-burst", state=X_STAR, request_count=1)
-        self.say(f"PASS {burst_size} concurrent burst rejections: no lost/duplicate receipt commits, X* unchanged")
+        self.say(f"PASS {burst_size} concurrent burst rejections: bounded nonqueued ingress, authority clock/head and X* unchanged")
 
         head = self.head()
         records = self.records()
         trusted = {head["public_key_id"]: head["engine_public_key"]}
         report = verify_chain(records, trusted)
-        assert report["valid"] and report["length"] == len(self.transcript) == head["length"]
+        assert report["valid"] and report["length"] == head["length"] < len(self.transcript)
         assert report["head_hash"] == head["head_hash"]
         by_hash = {receipt_hash(rec): rec for rec in records}
         assert len(by_hash) == len(records)
         for row in self.transcript:
+            if row["receipt_hash"] not in by_hash:
+                assert row["status"] in {403, 429, 503}
+                row["audit_domain"] = "ingress" if row["status"] == 403 else "admission"
+                continue
             rec = by_hash[row["receipt_hash"]]
             self.verify_receipt(rec)
             assert rec["request_hash"] == row["request_hash"] and rec["endpoint"] == row["endpoint"]
@@ -385,7 +400,7 @@ class LiveCampaign:
                    "rejection_latency_ns": {"min": rejected_ns[0], "median": rejected_ns[len(rejected_ns) // 2],
                                             "max": rejected_ns[-1]},
                    "limits": ["Python is not instruction-level constant time; floor and padded work are tested separately.",
-                              "Unauthenticated bad signatures do not quarantine claimed identities; trusted reports do.",
+                              "Untrusted ingress never ticks/appends authority; its signed bounded audit ring is separate and process-local.",
                               "JSONL engine supports a single process/worker; not a distributed ledger."]}
         dump(self.output / "summary.json", summary)
         dump(self.output / "head-public.json", head)

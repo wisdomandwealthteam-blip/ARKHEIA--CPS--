@@ -9,6 +9,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from arkheia_clearance import artifacts as A
 from arkheia_clearance.aegis import X_STAR
 from arkheia_clearance.receipts import GENESIS, receipt_hash
 from arkheia_clearance.service import ClearanceService, ConfigError, UNAVAILABLE, engine_from_env
@@ -49,7 +50,7 @@ def test_bad_bootstrap_disables_only_clearance(tmp_path, world, monkeypatch, fau
     try:
         client = TestClient(app, raise_server_exceptions=False)
         for path in ("/api/mandate/verify", "/api/aegis/evaluate", "/api/clearance/head"):
-            r = client.get(path) if path.endswith("/head") else client.post(path, content=b"{}")
+            r = client.get(path) if path.endswith("/head") else client.post(path, content=b"{}", headers={"Content-Type": "application/json"})
             assert r.status_code == 503 and r.content == UNAVAILABLE
             assert r.headers["cache-control"] == "no-store"
         assert client.get("/health").status_code == 200
@@ -81,8 +82,10 @@ def test_atomic_head_during_receipt_commits(h):
     service = ClearanceService(h.e, 0)
 
     def writer():
-        for _ in range(60):
-            h.e.verify_mandate(b"{}")
+        actor = h.w.agent("atomic-head")
+        lease = h.w.lease(actor, issued=0)
+        for i in range(60):
+            h.e.verify_mandate(A.to_bytes(h.w.mandate(actor, lease, t=h.e.clock + 1, tag=f"atomic-{i}")))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         job = pool.submit(writer)
@@ -105,6 +108,9 @@ def test_uncertain_disk_fault_latches_until_verified_restart(tmp_path, world, mo
     path = tmp_path / "chain.jsonl"
     engine = world.engine(ledger_path=path)
     service = ClearanceService(engine, 0)
+    actor = world.agent("disk-fault")
+    raw = A.to_bytes(world.mandate(actor, world.lease(actor, issued=0, max_amount=10),
+                                  t=1, tag="disk-fault", pool=11))
 
     def fail(*args):
         raise OSError("injected persistence fault")
@@ -122,15 +128,15 @@ def test_uncertain_disk_fault_latches_until_verified_restart(tmp_path, world, mo
                 fail()
 
             m.setattr(os, "close", bad_close)
-        status, _, body = service.dispatch("POST", "/api/mandate/verify", b"{}")
+        status, _, body = service.dispatch("POST", "/api/mandate/verify", raw)
         assert status == 503 and body == UNAVAILABLE
     # Even after the injected fault is removed, stale memory must not issue another verdict.
     assert engine.clock == 0 and engine.records() == []
     for _ in range(2):
-        status, _, body = service.dispatch("POST", "/api/mandate/verify", b"{}")
+        status, _, body = service.dispatch("POST", "/api/mandate/verify", raw)
         assert status == 503 and body == UNAVAILABLE
     recovered = world.engine(ledger_path=path)
-    assert recovered.verify_mandate(b"{}").status == 403
+    assert recovered.verify_mandate(raw).status == 403
     records = world.engine(ledger_path=path).records()
     assert len(records) == (1 if fault == "zero-write" else 2)
 

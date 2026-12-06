@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from cps_backend.config import settings
 from cps_backend.main import app
 from cps_backend.services import billing_store, clearcheck_store, stripe_service
+from tests.payment_helpers import new_owner, bind_purchase, paid_session, purchase_metadata, fake_checkout, SESSION_ID
 
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -38,13 +39,19 @@ def isolated_settings(tmp_path, monkeypatch):
     for key, value in updates.items():
         object.__setattr__(settings, key, value)
     monkeypatch.setattr(stripe, "api_key", None)
+    global OWNER
+    token, OWNER = new_owner()
+    client.headers["Authorization"] = "Bearer " + token
     yield
+    client.headers.pop("Authorization", None)
     for key, value in original.items():
         object.__setattr__(settings, key, value)
 
 
 def save_check(check_id=CHECK_ID):
-    clearcheck_store.save_check({"check_id": check_id, "findings": [], "findings_count": 0})
+    clearcheck_store.save_check({"check_id": check_id, "owner_id": OWNER, "findings": [], "findings_count": 0})
+    if check_id == CHECK_ID:
+        bind_purchase(OWNER, check_id)
 
 
 def make_event(
@@ -52,13 +59,14 @@ def make_event(
     check_id=CHECK_ID, mode="payment", payment_status="paid", metadata=None,
 ):
     if metadata is None:
-        metadata = {"purpose": "clearcheck_unlock", "check_id": check_id}
+        metadata = purchase_metadata(OWNER, check_id)
     return json.dumps({
         "id": event_id,
         "object": "event",
-        "type": event_type,
+        "type": event_type, "created": int(time.time()), "livemode": False,
         "data": {"object": {
-            "id": "cs_test_safe",
+            "id": SESSION_ID, "amount_total": 999, "currency": "usd", "livemode": False,
+            "client_reference_id": check_id,
             "object": "checkout.session",
             "mode": mode,
             "payment_status": payment_status,
@@ -184,7 +192,8 @@ def test_store_errors_are_retryable_and_details_are_not_exposed(error_type, monk
     def fail(*args, **kwargs):
         raise error_type(secret_details)
 
-    monkeypatch.setattr(clearcheck_store, "mark_unlocked", fail)
+    save_check()
+    monkeypatch.setattr(clearcheck_store, "fulfill_purchase", fail)
     response = send(make_event())
     assert response.status_code == 503
     assert secret_details not in response.text
@@ -236,10 +245,11 @@ def test_signed_subscription_events_still_update_and_cancel_subscription():
 
 def fake_session(monkeypatch, url="https://checkout.stripe.com/c/pay?token=abc"):
     captured = []
+    clearcheck_store.save_check({"check_id": CHECK_ID, "owner_id": OWNER, "findings": [], "findings_count": 0})
 
     def create(**kwargs):
         captured.append(kwargs)
-        return type("Session", (), {"id": "cs_fake", "url": url})()
+        return {**fake_checkout(**kwargs), "url": url}
 
     monkeypatch.setattr(stripe.checkout.Session, "create", create)
     return captured
@@ -249,12 +259,16 @@ def test_callback_urls_encode_both_frontend_contracts_and_preserve_path(monkeypa
     captured = fake_session(monkeypatch)
     object.__setattr__(settings, "public_base_url", "https://frontend.example/app///")
     check_id = "chk_a&checkout=evil ?#ü"
-    result = stripe_service.create_clearcheck_checkout_session(check_id, "private@example.com")
+    clearcheck_store.save_check({"check_id": check_id, "owner_id": OWNER, "findings": []})
+    result = stripe_service.create_clearcheck_checkout_session(check_id, "private@example.com", owner_id=OWNER)
     assert result == "https://checkout.stripe.com/c/pay?token=abc"
     call = captured[0]
     assert call["mode"] == "payment"
     assert call["client_reference_id"] == check_id
-    assert call["metadata"] == {"purpose": "clearcheck_unlock", "check_id": check_id}
+    assert call["metadata"]["purpose"] == "clearcheck_unlock"
+    assert call["metadata"]["check_id"] == check_id
+    assert call["metadata"]["owner_ref"] == OWNER
+    assert call["metadata"]["order_id"].startswith("ord_")
     assert call["customer_email"] == "private@example.com"
     assert call["line_items"][0]["price_data"]["unit_amount"] == 999
     for key, outcome in [("success_url", "success"), ("cancel_url", "cancelled")]:
@@ -274,7 +288,7 @@ def test_callback_urls_encode_both_frontend_contracts_and_preserve_path(monkeypa
 def test_valid_public_urls_are_accepted(url, monkeypatch):
     captured = fake_session(monkeypatch)
     object.__setattr__(settings, "public_base_url", url)
-    stripe_service.create_clearcheck_checkout_session(CHECK_ID)
+    stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER)
     assert len(captured) == 1
 
 
@@ -291,7 +305,7 @@ def test_invalid_public_urls_are_rejected_before_stripe_call(url, monkeypatch):
     captured = fake_session(monkeypatch)
     object.__setattr__(settings, "public_base_url", url)
     with pytest.raises(stripe_service.StripeCheckoutConfigurationError):
-        stripe_service.create_clearcheck_checkout_session(CHECK_ID)
+        stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER)
     assert not captured
 
 
@@ -304,7 +318,7 @@ def test_invalid_public_urls_are_rejected_before_stripe_call(url, monkeypatch):
 def test_invalid_returned_session_urls_are_rejected(url, monkeypatch):
     fake_session(monkeypatch, url=url)
     with pytest.raises(stripe_service.StripeCheckoutInvalidSessionError):
-        stripe_service.create_clearcheck_checkout_session(CHECK_ID)
+        stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER)
 
 
 @pytest.mark.parametrize("secret", ["", " \n\t"])
@@ -312,7 +326,7 @@ def test_blank_api_key_is_rejected_before_call(secret, monkeypatch):
     captured = fake_session(monkeypatch)
     object.__setattr__(settings, "stripe_secret_key", secret)
     with pytest.raises(stripe_service.StripeNotConfiguredError):
-        stripe_service.create_clearcheck_checkout_session(CHECK_ID)
+        stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER)
     assert not captured
 
 
@@ -321,7 +335,7 @@ def test_invalid_price_is_rejected_before_call(price, monkeypatch):
     captured = fake_session(monkeypatch)
     object.__setattr__(settings, "clearcheck_price_cents", price)
     with pytest.raises(stripe_service.StripeCheckoutConfigurationError):
-        stripe_service.create_clearcheck_checkout_session(CHECK_ID)
+        stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER)
     assert not captured
 
 

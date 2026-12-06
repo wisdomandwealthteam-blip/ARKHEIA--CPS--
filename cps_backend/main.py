@@ -9,6 +9,7 @@ Or in production (see render.yaml):
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import get_args
 
@@ -17,8 +18,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from starlette.datastructures import MutableHeaders
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
+from arkheia_clearance.ingress import Admission
 from cps_backend.config import settings
 from cps_backend.product_metadata import (
     PRODUCT_LICENSE,
@@ -30,6 +33,7 @@ from cps_backend.product_metadata import (
 from cps_backend.routers import billing, clearcheck, governance, health, receipts, risk
 from cps_backend.routers import clearance, platform_checks
 from cps_backend.schemas.common import ErrorResponse
+from cps_backend.services import billing_store, clearcheck_store
 from cps_backend.utils.logging_setup import logger
 from cps_backend.utils.redaction import safe_validation_errors
 
@@ -68,6 +72,32 @@ fastapi_app.include_router(platform_checks.router)
 # ARKHEIA Mandate / Aegis-Swarm pre-execution verification (additive):
 # /api/mandate/verify, /api/aegis/evaluate, /api/clearance/head. 503 unless configured.
 fastapi_app.include_router(clearance.router)
+
+_readiness_admission = Admission(capacity=12, refill_per_second=1, concurrency=1)
+
+
+def _check_readiness() -> None:
+    # Local durable dependencies only. No Stripe/network call and no capability
+    # creation. Missing optional enterprise keys/clearance never gate consumers.
+    billing_store.get_subscription("__readiness_probe__")
+    clearcheck_store.owner_exists("__readiness_probe__")
+
+
+@fastapi_app.get("/ready", tags=["system"])
+async def readiness():
+    rejected = _readiness_admission.acquire()
+    if rejected is not None:
+        return JSONResponse({"status": "unavailable"}, status_code=503,
+                            headers={"Cache-Control": "no-store", "Retry-After": "1"})
+    try:
+        await run_in_threadpool(_check_readiness)
+        return JSONResponse({"status": "ready"}, headers={"Cache-Control": "no-store"})
+    except Exception:
+        return JSONResponse({"status": "unavailable"}, status_code=503,
+                            headers={"Cache-Control": "no-store", "Retry-After": "1"})
+    finally:
+        _readiness_admission.release()
+
 
 # Extend FastAPI's normal, cached schema rather than rebuilding route metadata.
 # This retains schema visibility, security definitions, and operation IDs.
@@ -159,6 +189,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @fastapi_app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     request_id = getattr(request.state, "request_id", None) or str(uuid.uuid4())
+    if isinstance(exc, billing_store.BillingStoreError):
+        return JSONResponse(status_code=503, content={"error": "billing_unavailable",
+            "detail": "Billing is temporarily unavailable.", "request_id": request_id},
+            headers={"X-Request-ID": request_id, "Retry-After": "1"})
     # Exception text and traceback may contain provider responses or PII.
     logger.error("unhandled exception request_id=%s exception_class=%s", request_id, type(exc).__name__)
     return JSONResponse(
@@ -172,25 +206,92 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
+class _BoundedBodies:
+    """Bound non-clearance bodies before Pydantic/Stripe/owner buffering.
+
+    Clearance/demo own tighter pre-buffer gates. Consumer/webhook bodies have
+    a 1 MiB limit, five-second total stream timeout and 16 nonqueued slots.
+    No per-client quota map or raw body/target logging.
+    """
+    MAX_BYTES = 1_048_576
+    TIMEOUT_SECONDS = 5
+
+    def __init__(self, app):
+        self.app = app
+        self.admission = Admission(capacity=128, refill_per_second=32, concurrency=16)
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}
+                or scope.get("path") in {"/api/mandate/verify", "/api/aegis/evaluate", "/api/clearance/demo-verify"}):
+            return await self.app(scope, receive, send)
+        # Production consumer throughput policy is not the offline/local
+        # deterministic test contract. Slots, byte caps and timeout always apply.
+        rejected = self.admission.acquire(rate_limit=settings.is_production)
+        if rejected is not None:
+            return await self._error(scope, receive, send, 429 if rejected == "rate_limited" else 503)
+        try:
+            lengths = Headers(scope=scope).getlist("content-length")
+            if lengths:
+                if len(lengths) != 1 or not lengths[0] or any(c not in "0123456789" for c in lengths[0]):
+                    return await self._error(scope, receive, send, 400)
+                normalized = lengths[0].lstrip("0") or "0"
+                if len(normalized) > 7 or int(normalized) > self.MAX_BYTES:
+                    return await self._error(scope, receive, send, 413)
+            body = bytearray()
+            try:
+                async with asyncio.timeout(self.TIMEOUT_SECONDS):
+                    more = True
+                    while more:
+                        message = await receive()
+                        if message["type"] != "http.request":
+                            return await self._error(scope, receive, send, 400)
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > self.MAX_BYTES:
+                            return await self._error(scope, receive, send, 413)
+                        body.extend(chunk)
+                        more = message.get("more_body", False)
+            except TimeoutError:
+                return await self._error(scope, receive, send, 408)
+            except Exception:
+                # This runs outside the route/request-id exception boundary.
+                # Transport exceptions can retain request data; never rethrow
+                # their raw text/traceback to Uvicorn's error logger.
+                return await self._error(scope, receive, send, 400)
+            sent = False
+
+            async def buffered_receive():
+                nonlocal sent
+                if sent:
+                    return await receive()
+                sent = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+            return await self.app(scope, buffered_receive, send)
+        finally:
+            self.admission.release()
+
+    async def _error(self, scope, receive, send, code):
+        request_id = str(uuid.uuid4())
+        response = JSONResponse({"error": "request_rejected", "detail": "Request could not be accepted.",
+                                 "request_id": request_id}, status_code=code,
+                                headers={"X-Request-ID": request_id, "Cache-Control": "no-store",
+                                         "X-Robots-Tag": "noindex, nofollow"})
+        await response(scope, receive, send)
+
+
+fastapi_app.add_middleware(_BoundedBodies)
+
+
 class _CORSApplication(CORSMiddleware):
     """Outermost ASGI CORS wrapper with access to FastAPI's usual API."""
 
     def __getattr__(self, name: str):
         return getattr(self.app, name)
 
-    async def send(self, message, send, request_headers):
-        async def send_explicit_origin(message):
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                # Browsers reject '*' for credentials='include', even if
-                # the request did not happen to include a Cookie header.
-                if (headers.get("access-control-allow-origin") == "*"
-                        and headers.get("access-control-allow-credentials") == "true"):
-                    headers["Access-Control-Allow-Origin"] = request_headers["origin"]
-                    headers.add_vary_header("Origin")
-            await send(message)
-
-        await super().send(message, send_explicit_origin, request_headers)
+    def __init__(self, app, **kwargs):
+        if kwargs.get("allow_credentials") and "*" in kwargs.get("allow_origins", ()):
+            raise ValueError("Wildcard credential-bearing CORS is forbidden")
+        super().__init__(app, **kwargs)
 
     @property
     def dependency_overrides(self):

@@ -14,6 +14,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from cps_backend.config import Settings, settings
 from cps_backend.main import app
 from cps_backend.services import billing_store, clearcheck_store, stripe_service
+from tests.payment_helpers import new_owner, fake_checkout, paid_trial
 from cps_backend.services.auth import ApiKeyContext, get_api_key_context
 from cps_backend.services.tiers import Tier
 
@@ -25,7 +26,7 @@ HELPERS = ("report", "trial", "tenant", "portal", "trial_portal")
 ROUTES = (
     ("/api/clearcheck/checkout", {"check_id": CHECK_ID}),
     ("/api/clearcheck/checkout", {"plan": "trial_7d"}),
-    ("/api/clearcheck/trial/portal", {"session_id": SESSION_ID}),
+    ("/api/clearcheck/trial/portal", {}),
     ("/billing/create-checkout-session", {"tier": "pro"}),
     ("/billing/create-portal-session", {}),
 )
@@ -56,10 +57,10 @@ def isolated_settings(tmp_path, monkeypatch):
         lambda: ApiKeyContext(key="local-only", tier=Tier.PRO, tenant_id="tenant-local"),
     )
     try:
-        clearcheck_store.save_check({"check_id": CHECK_ID, "findings": []})
-        billing_store.record_paid_trial(
-            SESSION_ID, "cus_trial_local", "sub_trial_local", int(time.time()) + 604800,
-        )
+        global OWNER, OWNER_TOKEN
+        OWNER_TOKEN, OWNER = new_owner()
+        clearcheck_store.save_check({"check_id": CHECK_ID, "owner_id": OWNER, "findings": []})
+        paid_trial(OWNER)
         billing_store.upsert_subscription(billing_store.SubscriptionRecord(
             tenant_id="tenant-local", stripe_customer_id="cus_tenant_local",
             stripe_subscription_id="sub_tenant_local", tier="pro", status="active",
@@ -73,9 +74,10 @@ def isolated_settings(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def stripe_calls(monkeypatch):
-    checkout = Mock(return_value=SimpleNamespace(
-        id="cs_test_local_only", url="https://checkout.stripe.com/c/pay",
-    ))
+    checkout = Mock(side_effect=fake_checkout)
+    monkeypatch.setattr(stripe.Price, "retrieve", lambda price_id: dict(active=True,
+        currency="usd", livemode=False, unit_amount=100 if "setup" in price_id else 1000,
+        recurring=None if "setup" in price_id else {"interval": "month", "interval_count": 1}))
     portal = Mock(return_value=SimpleNamespace(url="https://billing.stripe.com/p/session"))
     monkeypatch.setattr(stripe.checkout.Session, "create", checkout)
     monkeypatch.setattr(stripe.billing_portal.Session, "create", portal)
@@ -84,14 +86,14 @@ def stripe_calls(monkeypatch):
 
 def invoke(helper, **kwargs):
     if helper == "report":
-        return stripe_service.create_clearcheck_checkout_session(CHECK_ID, **kwargs)
+        return stripe_service.create_clearcheck_checkout_session(CHECK_ID, owner_id=OWNER, **kwargs)
     if helper == "trial":
-        return stripe_service.create_clearcheck_trial_checkout_session(**kwargs)
+        return stripe_service.create_clearcheck_trial_checkout_session(owner_id=OWNER, **kwargs)
     if helper == "tenant":
         return stripe_service.create_checkout_session("tenant-local", Tier.PRO, **kwargs)
     if helper == "portal":
         return stripe_service.create_portal_session("cus_tenant_local", **kwargs)
-    return stripe_service.create_clearcheck_trial_portal_session(SESSION_ID, **kwargs)
+    return stripe_service.create_clearcheck_trial_portal_session(OWNER, **kwargs)
 
 
 def return_urls(stripe_calls):
@@ -193,6 +195,7 @@ def test_routes_use_request_origin_and_never_user_redirect_queries(path, body, s
             path + "?return_url=https://evil.example&success_url=https://evil.example",
             json=body,
             headers={
+                "Authorization": "Bearer " + OWNER_TOKEN,
                 "X-Forwarded-Host": "evil.example",
                 "Forwarded": "host=evil.example;proto=http",
                 "Origin": "https://evil.example",
@@ -213,7 +216,7 @@ def test_uvicorn_proxy_scheme_supported_but_forwarded_host_is_ignored(trusted, s
     ) as client:
         response = client.post(
             "/api/clearcheck/checkout", json={"plan": "trial_7d"},
-            headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"},
+            headers={"Authorization": "Bearer " + OWNER_TOKEN, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"},
         )
     assert response.status_code == 200, response.text
     scheme = "https" if trusted else "http"
@@ -224,7 +227,7 @@ def test_uvicorn_proxy_scheme_supported_but_forwarded_host_is_ignored(trusted, s
 def test_invalid_public_config_routes_return_sanitized_503(path, body, stripe_calls, caplog):
     object.__setattr__(settings, "public_base_url", "https://user:private-secret@example.com/?q=private")
     with TestClient(app, base_url=RENDER_ORIGIN, raise_server_exceptions=False) as client:
-        response = client.post(path, json=body)
+        response = client.post(path, json=body, headers={"Authorization": "Bearer " + OWNER_TOKEN})
     assert response.status_code == 503, response.text
     assert "private-secret" not in response.text + caplog.text
     assert "user:" not in response.text + caplog.text
@@ -241,13 +244,16 @@ def test_trial_callbacks_preserve_placeholder_amount_and_metadata(subscription, 
         monkeypatch.setenv("STRIPE_TRIAL_SETUP_PRICE_ID", "price_trial_setup")
         monkeypatch.setenv("STRIPE_MONTHLY_PRICE_ID", "price_trial_monthly")
     stripe_service.create_clearcheck_trial_checkout_session(
-        "customer@example.invalid", request_base_url=RENDER_ORIGIN + "/",
+        "customer@example.invalid", owner_id=OWNER, request_base_url=RENDER_ORIGIN + "/",
     )
     params = stripe_calls[0].call_args.kwargs
     assert params["success_url"] == RENDER_ORIGIN + "/?trial=active&session_id={CHECKOUT_SESSION_ID}"
     assert params["cancel_url"] == RENDER_ORIGIN + "/?trial=canceled"
     assert "ericscott.ai" not in repr(params)
-    assert params["metadata"] == {"plan": "trial_7d", "product": "clearcheck_gate"}
+    assert params["metadata"]["plan"] == "trial_7d"
+    assert params["metadata"]["product"] == "clearcheck_gate"
+    assert params["metadata"]["owner_ref"] == OWNER
+    assert params["metadata"]["order_id"] == params["client_reference_id"]
     assert params["customer_email"] == "customer@example.invalid"
     if subscription:
         assert params["mode"] == "subscription"
@@ -282,20 +288,19 @@ def test_tenant_checkout_contract_preserved(tier, price, stripe_calls):
 
 def test_trial_portal_uses_only_stored_customer_and_preserves_billing_return(stripe_calls):
     result = stripe_service.create_clearcheck_trial_portal_session(
-        SESSION_ID, request_base_url=RENDER_ORIGIN,
+        OWNER, request_base_url=RENDER_ORIGIN,
     )
     assert result == "https://billing.stripe.com/p/session"
     stripe_calls[1].assert_called_once_with(
-        customer="cus_trial_local", return_url=RENDER_ORIGIN + "/?tab=billing",
+        customer="cus_localTest", return_url=RENDER_ORIGIN + "/?tab=billing",
     )
 
 
 def test_trial_portal_unknown_and_one_time_payment_behavior_preserved(stripe_calls):
     assert stripe_service.create_clearcheck_trial_portal_session("cs_test_unknown") is None
     payment_session = "cs_test_abcdef0123456789abcdef0123456789"
-    billing_store.record_paid_trial(
-        payment_session, "cus_one_time", None, int(time.time()) + 604800,
-    )
+    _, another_owner = new_owner()
+    paid_trial(another_owner, session_id=payment_session, recurring=False)
     with pytest.raises(stripe_service.ClearCheckNoRecurringSubscriptionError):
-        stripe_service.create_clearcheck_trial_portal_session(payment_session)
+        stripe_service.create_clearcheck_trial_portal_session(another_owner)
     stripe_calls[1].assert_not_called()

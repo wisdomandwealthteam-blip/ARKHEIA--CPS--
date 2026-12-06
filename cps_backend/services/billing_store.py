@@ -5,13 +5,11 @@ Persists subscription records: which tenant has which Stripe customer/
 subscription ID, what tier they're on, and whether their subscription is
 currently active.
 
-WHY A JSON FILE: you asked for "a simple database or JSON file," and for
-a single-instance deployment this is genuinely fine — it's durable across
-restarts (unlike the in-memory rate limiter), requires no separate
-service to run, and is trivial to inspect/debug by just opening the
-file. It will NOT work correctly across multiple server instances or
-concurrent writers (see the file-locking caveat below) — that's the
-signal you've outgrown this and need a real database (Postgres, etc.).
+Legacy tenant JSON uses cross-process flock and fsynced atomic replacement.
+It is suitable only for processes sharing one persistent POSIX disk, not
+horizontal instances with separate disks. Corruption fails unavailable without
+erasing records. New owned consumer payments/trials/orders live atomically in
+clearcheck_store; the historical unowned trial SQLite remains for review only.
 
 SWAP-IN PATH: every other module talks to this file only through the
 five functions below (`get_subscription`, `upsert_subscription`,
@@ -31,12 +29,27 @@ from datetime import datetime, timezone
 
 from cps_backend.config import settings
 from cps_backend.services.tiers import Tier
+from cps_backend.services.durable_json import atomic_write, locked_file, unique_object, invalid_constant
 from cps_backend.utils.logging_setup import logger
 
-# A single process-wide lock. This makes concurrent requests within ONE
-# process safe. It does NOT make concurrent writes safe across multiple
-# processes/instances — see module docstring.
+# Single persistent host, cross-process flock plus durable atomic replacement.
 _lock = threading.Lock()
+
+
+class BillingStoreError(Exception):
+    """Billing persistence is unavailable/corrupt; fail closed and preserve it."""
+
+
+@contextmanager
+def _json_lock():
+    try:
+        with locked_file(settings.billing_store_path, _lock):
+            yield
+    except OSError:
+        error = BillingStoreError("Billing records are temporarily unavailable.")
+    else:
+        return
+    raise error
 
 
 @dataclass
@@ -59,32 +72,49 @@ class SubscriptionRecord:
 
 def _ensure_store_file() -> None:
     path = settings.billing_store_path
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     if not os.path.exists(path):
-        with open(path, "w") as f:
-            json.dump({}, f)
+        _write_all({})
 
 
 def _read_all() -> dict[str, dict]:
     _ensure_store_file()
-    with open(settings.billing_store_path, "r") as f:
-        try:
-            return json.load(f)
-        except json.JSONDecodeError:
-            logger.error("billing store file is corrupt; treating as empty")
-            return {}
+    try:
+        with open(settings.billing_store_path, encoding="utf-8") as f:
+            data = json.load(f, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        _validate(data)
+        return data
+    except (OSError, ValueError, TypeError, UnicodeError):
+        error = BillingStoreError("Billing records are temporarily unavailable.")
+    # Decoder exceptions can retain the document. Do not retain their context.
+    raise error
+
+
+def _validate(data: dict) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("Invalid structure")
+    for key, row in data.items():
+        if not isinstance(key, str) or not isinstance(row, dict):
+            raise ValueError("Invalid structure")
+        record = SubscriptionRecord(**row)
+        if record.tenant_id != key or any(not isinstance(row.get(k), str) for k in ("tenant_id", "tier", "status", "updated_at")):
+            raise ValueError("Invalid structure")
+        if any(row.get(k) is not None and not isinstance(row[k], str) for k in ("stripe_customer_id", "stripe_subscription_id", "current_period_end")):
+            raise ValueError("Invalid structure")
 
 
 def _write_all(data: dict[str, dict]) -> None:
-    path = settings.billing_store_path
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp_path, path)  # atomic on POSIX — avoids a half-written file
+    try:
+        _validate(data)
+        atomic_write(settings.billing_store_path, data)
+    except (OSError, ValueError, TypeError):
+        error = BillingStoreError("Billing records are temporarily unavailable.")
+    else:
+        return
+    raise error
 
 
 def get_subscription(tenant_id: str) -> SubscriptionRecord | None:
-    with _lock:
+    with _json_lock():
         data = _read_all()
         record = data.get(tenant_id)
         return SubscriptionRecord(**record) if record else None
@@ -92,7 +122,7 @@ def get_subscription(tenant_id: str) -> SubscriptionRecord | None:
 
 def upsert_subscription(record: SubscriptionRecord) -> None:
     record.updated_at = datetime.now(timezone.utc).isoformat()
-    with _lock:
+    with _json_lock():
         data = _read_all()
         data[record.tenant_id] = asdict(record)
         _write_all(data)
@@ -105,7 +135,7 @@ def upsert_subscription(record: SubscriptionRecord) -> None:
 
 
 def delete_subscription(tenant_id: str) -> None:
-    with _lock:
+    with _json_lock():
         data = _read_all()
         if tenant_id in data:
             del data[tenant_id]
@@ -114,7 +144,7 @@ def delete_subscription(tenant_id: str) -> None:
 
 
 def all_subscriptions() -> list[SubscriptionRecord]:
-    with _lock:
+    with _json_lock():
         data = _read_all()
         return [SubscriptionRecord(**v) for v in data.values()]
 
@@ -148,10 +178,6 @@ def effective_tier(tenant_id: str) -> Tier:
         return Tier.FREE
 
 
-class BillingStoreError(Exception):
-    """Trial persistence is unavailable; callers must fail closed."""
-
-
 @dataclass(frozen=True)
 class TrialRecord:
     session_id: str
@@ -178,6 +204,7 @@ def _trial_db():
         connection = sqlite3.connect(path, timeout=5)
         os.chmod(path, 0o600)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA synchronous=FULL")
         with connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS trials (

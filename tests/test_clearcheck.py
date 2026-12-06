@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from cps_backend.config import settings
 from cps_backend.main import app
 from cps_backend.services import clearcheck_store
+from tests.payment_helpers import new_owner, bind_purchase, paid_session, purchase_metadata, fake_checkout, SESSION_ID
 
 client = TestClient(app, raise_server_exceptions=False)
 
@@ -39,7 +40,11 @@ def isolated_store(tmp_path):
     object.__setattr__(
         settings, "clearcheck_store_path", str(tmp_path / "clearcheck_checks.json")
     )
+    global OWNER
+    token, OWNER = new_owner()
+    client.headers["Authorization"] = "Bearer " + token
     yield
+    client.headers.pop("Authorization", None)
     object.__setattr__(settings, "clearcheck_store_path", original)
 
 
@@ -107,26 +112,13 @@ def _signed_webhook_headers(payload: bytes, secret: str = WEBHOOK_SECRET) -> dic
 
 
 def _checkout_completed_event(check_id: str, event_id: str = "evt_test_1") -> bytes:
-    return json.dumps(
-        {
-            "id": event_id,
-            "object": "event",
-            "api_version": "2024-06-20",
-            "type": "checkout.session.completed",
-            "data": {
-                "object": {
-                    "id": "cs_test_1",
-                    "object": "checkout.session",
-                    "mode": "payment",
-                    "payment_status": "paid",
-                    "metadata": {
-                        "purpose": "clearcheck_unlock",
-                        "check_id": check_id,
-                    },
-                }
-            },
-        }
-    ).encode()
+    if clearcheck_store.get_check(check_id, OWNER):
+        session = paid_session(bind_purchase(OWNER, check_id))
+    else:
+        session = dict(id=SESSION_ID, mode="payment", payment_status="paid",
+            metadata=purchase_metadata(OWNER, check_id))
+    return json.dumps({"id": event_id, "object": "event", "type": "checkout.session.completed",
+        "created": int(time.time()), "livemode": False, "data": {"object": session}}).encode()
 
 
 def _unlock_via_webhook(check_id: str, event_id: str = "evt_test_1"):
@@ -368,13 +360,9 @@ def test_checkout_returns_stripe_url(stripe_configured, monkeypatch):
 
     captured: dict = {}
 
-    class FakeSession:
-        id = "cs_test_fake"
-        url = "https://checkout.stripe.com/pay/cs_test_fake"
-
     def fake_create(**kwargs):
         captured.update(kwargs)
-        return FakeSession()
+        return fake_checkout(**kwargs)
 
     import stripe
 
@@ -385,12 +373,12 @@ def test_checkout_returns_stripe_url(stripe_configured, monkeypatch):
         json={"check_id": check_id, "customer_email": SECRET_EMAIL},
     )
     assert resp.status_code == 200
-    assert resp.json()["checkout_url"] == FakeSession.url
+    assert resp.json()["checkout_url"] == "https://checkout.stripe.com/c/pay"
     assert captured["mode"] == "payment"
-    assert captured["metadata"] == {
-        "purpose": "clearcheck_unlock",
-        "check_id": check_id,
-    }
+    assert captured["metadata"]["purpose"] == "clearcheck_unlock"
+    assert captured["metadata"]["check_id"] == check_id
+    assert captured["metadata"]["owner_ref"] == OWNER
+    assert captured["metadata"]["order_id"].startswith("ord_")
 
 
 def test_checkout_already_unlocked_is_400(stripe_configured):

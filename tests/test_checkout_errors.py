@@ -15,6 +15,7 @@ from cps_backend.config import settings
 from cps_backend.main import app
 from cps_backend.routers import clearcheck as clearcheck_router
 from cps_backend.services import clearcheck_store, stripe_service
+from tests.payment_helpers import new_owner, fake_checkout
 
 
 CHECKOUT = "/api/clearcheck/checkout"
@@ -48,6 +49,9 @@ def isolated_settings(tmp_path):
 @pytest.fixture
 def client():
     with TestClient(app, raise_server_exceptions=False) as test_client:
+        token, owner = new_owner()
+        test_client.headers["Authorization"] = "Bearer " + token
+        test_client.owner_id = owner
         yield test_client
 
 
@@ -60,9 +64,9 @@ def stripe_create(monkeypatch):
 
 
 @pytest.fixture
-def saved_check():
+def saved_check(client):
     clearcheck_store.save_check(
-        {"check_id": CHECK_ID, "jurisdiction": "US", "findings": [],
+        {"check_id": CHECK_ID, "owner_id": client.owner_id, "jurisdiction": "US", "findings": [],
          "findings_count": 0, "redacted_summary": []}
     )
     return CHECK_ID
@@ -84,7 +88,7 @@ def assert_error(response, status, code, *secrets):
 def test_checkout_success_uses_mocked_stripe_sdk(client, stripe_create, saved_check):
     url = "https://checkout.stripe.com/pay/cs_test_checkout"
     stripe_create.side_effect = None
-    stripe_create.return_value = SimpleNamespace(id="cs_test_checkout", url=url)
+    stripe_create.side_effect = lambda **kw: {**fake_checkout(**kw), "url": url}
 
     response = client.post(
         CHECKOUT, json={"check_id": saved_check, "customer_email": EMAIL}
@@ -97,9 +101,9 @@ def test_checkout_success_uses_mocked_stripe_sdk(client, stripe_create, saved_ch
     assert kwargs["mode"] == "payment"
     assert kwargs["customer_email"] == EMAIL
     assert kwargs["client_reference_id"] == saved_check
-    assert kwargs["metadata"] == {
-        "purpose": "clearcheck_unlock", "check_id": saved_check
-    }
+    assert kwargs["metadata"]["purpose"] == "clearcheck_unlock"
+    assert kwargs["metadata"]["check_id"] == saved_check
+    assert kwargs["metadata"]["owner_ref"] == client.owner_id
     assert kwargs["line_items"][0]["price_data"]["unit_amount"] == 999
     for key, result in (("success_url", "success"), ("cancel_url", "cancelled")):
         callback = urlsplit(kwargs[key])
@@ -182,8 +186,8 @@ def test_nonempty_legacy_id_is_looked_up_without_normalization(client, stripe_cr
     stripe_create.side_effect = None
     stripe_create.return_value = SimpleNamespace(id="cs_legacy", url="https://stripe.example/cs")
     response = client.post(CHECKOUT, json={"check_id": check_id})
-    assert response.status_code == 200, response.text
-    assert stripe_create.call_args.kwargs["metadata"]["check_id"] == check_id
+    assert_error(response, 404, "check_not_found")
+    stripe_create.assert_not_called()
 
 
 def test_report_accepts_encoded_legacy_path_separator(client):
@@ -191,9 +195,8 @@ def test_report_accepts_encoded_legacy_path_separator(client):
     clearcheck_store.save_check({"check_id": check_id, "jurisdiction": "US", "findings": []})
     clearcheck_store.mark_unlocked(check_id, "evt_legacy")
     response = client.get(f"/api/clearcheck/report/{quote(check_id, safe='')}")
-    assert response.status_code == 200, response.text
-    assert response.json()["check_id"] == check_id
-    assert response.json()["unlocked"] is True
+    assert response.status_code == 404, response.text
+    assert clearcheck_store.get_check(check_id)["unlocked"] is True
 
 
 @pytest.mark.parametrize("check_id", [".", ".."])
@@ -201,9 +204,8 @@ def test_report_accepts_encoded_separator_for_dot_segment_ids(client, check_id):
     clearcheck_store.save_check({"check_id": check_id, "jurisdiction": "US", "findings": []})
     clearcheck_store.mark_unlocked(check_id, "evt_dot")
     response = client.get(f"/api/clearcheck/report%2F{quote(check_id, safe='')}")
-    assert response.status_code == 200, response.text
-    assert response.json()["check_id"] == check_id
-    assert response.json()["unlocked"] is True
+    assert response.status_code == 404, response.text
+    assert clearcheck_store.get_check(check_id)["unlocked"] is True
 
 
 def test_unlocked_check_is_400_without_sdk_call(client, stripe_create, saved_check):
@@ -233,14 +235,15 @@ def test_store_lookup_errors_are_mapped_and_do_not_leak(
     assert PROVIDER_MESSAGE not in caplog.text
     assert EMAIL not in caplog.text
     assert KEY not in caplog.text
-    lookup.assert_called_once_with(CHECK_ID)
+    lookup.assert_called_once_with(CHECK_ID, client.owner_id)
     stripe_create.assert_not_called()
 
 
 def test_corrupt_store_file_is_503_not_unknown_check(client, stripe_create, tmp_path):
     (tmp_path / "checks.json").write_text("{invalid json", encoding="utf-8")
     response = client.post(CHECKOUT, json={"check_id": CHECK_ID})
-    assert_error(response, 503, "check_store_corrupt")
+    assert response.status_code == 503
+    assert "temporarily unavailable" in response.text
     stripe_create.assert_not_called()
 
 
@@ -249,7 +252,8 @@ def test_unreadable_store_path_is_503_not_unknown_check(client, stripe_create, t
     path.mkdir()
     object.__setattr__(settings, "clearcheck_store_path", str(path))
     response = client.post(CHECKOUT, json={"check_id": CHECK_ID})
-    assert_error(response, 503, "check_store_unavailable")
+    assert response.status_code == 503
+    assert "temporarily unavailable" in response.text
     stripe_create.assert_not_called()
 
 
@@ -275,7 +279,7 @@ def test_stripe_service_errors_are_safely_mapped(
     assert EMAIL not in caplog.text
     assert KEY not in caplog.text
     service.assert_called_once_with(
-        check_id=saved_check, customer_email=EMAIL,
+        check_id=saved_check, customer_email=EMAIL, owner_id=client.owner_id,
         request_base_url="http://testserver/",
     )
     stripe_create.assert_not_called()

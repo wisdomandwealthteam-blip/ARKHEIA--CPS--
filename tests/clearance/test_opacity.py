@@ -110,5 +110,7 @@ def test_ledger_fault_returns_fixed_503_and_no_verdict(h, monkeypatch):
         raise OSError("disk gone")
 
     monkeypatch.setattr(h.e._ledger, "append", broken)
-    status, _, body = svc.dispatch("POST", "/api/mandate/verify", b"{}")
+    actor = h.w.agent("ledger-fault")
+    raw = A.to_bytes(h.w.mandate(actor, h.w.lease(actor, issued=0), t=h.t(), tag="ledger-fault"))
+    status, _, body = svc.dispatch("POST", "/api/mandate/verify", raw)
     assert status == 503 and json.loads(body)["receipt_hash"] is None

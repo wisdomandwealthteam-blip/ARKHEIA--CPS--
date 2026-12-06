@@ -24,6 +24,7 @@ from typing import Mapping
 
 from . import timing, wire
 from .engine import AEGIS_EP, MANDATE_EP, REJECTION_SCHEMA, ClearanceEngine
+from .ingress import Admission, TrustedIngress
 from .policy import Policy
 from .receipts import LedgerError
 
@@ -42,6 +43,8 @@ class ClearanceService:
             raise ConfigError("floor_ns must be a non-negative integer")
         self.engine = engine
         self.floor_ns = floor_ns
+        self.admission = Admission()
+        self.ingress = (getattr(engine, "_production_ingress", None) or TrustedIngress(engine)) if engine is not None else None
 
     def dispatch(self, method: str, path: str, body: bytes,
                  headers: Mapping[str, str] | None = None) -> tuple[int, list[tuple[str, str]], bytes]:
@@ -56,15 +59,33 @@ class ClearanceService:
         if method != "POST":
             return 405, JSON_HEADERS, wire.jcs({"error": "method_not_allowed"})
         start = timing.now_ns()
+        if self.engine is None:
+            timing.hold_until(start, self.floor_ns)
+            return 503, JSON_HEADERS, UNAVAILABLE
+        rejected = self.admission.acquire()
+        if rejected is not None:
+            return (429 if rejected == "rate_limited" else 503), JSON_HEADERS, UNAVAILABLE
+        quota = None
         try:
-            if self.engine is None:
-                status, payload = 503, UNAVAILABLE
+            identity, reason = self.ingress.authenticate(path, body)
+            if identity is None:
+                status, payload = 403, self.ingress.reject(path, body, reason)
             else:
-                fn = self.engine.verify_mandate if path == MANDATE_EP else self.engine.evaluate_aegis
-                r = fn(body, headers)
-                status, payload = r.status, r.body
+                candidate = self.ingress.quota(identity)
+                rejected = candidate.acquire()
+                if rejected is not None:
+                    status, payload = (429 if rejected == "rate_limited" else 503), UNAVAILABLE
+                else:
+                    quota = candidate
+                    fn = self.engine.verify_mandate if path == MANDATE_EP else self.engine.evaluate_aegis
+                    r = fn(body, headers)
+                    status, payload = r.status, r.body
         except Exception:  # noqa: BLE001 — ledger/signing fault: refuse, never emit an unreceipted verdict
             status, payload = 503, UNAVAILABLE
+        finally:
+            if quota is not None:
+                quota.release()
+            self.admission.release()
         timing.hold_until(start, self.floor_ns)
         return status, JSON_HEADERS, payload
 
@@ -114,7 +135,7 @@ def _engine_from_env(env: Mapping[str, str] | None = None, policy: Policy | None
         return ClearanceEngine(signer=wire.Signer.from_seed(seed), audit_key=audit,
                                custos_issuers=trust["custos_issuers"], sensors=trust["sensors"],
                                release_authorities=trust["release_authorities"], policy=policy,
-                               ledger_path=ledger_path)
+                               ledger_path=ledger_path, trusted_ingress_required=True)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 

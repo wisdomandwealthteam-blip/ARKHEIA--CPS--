@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -25,14 +26,11 @@ from cps_backend.config import settings
 from cps_backend.services import clearcheck_store
 from cps_backend.services.billing_store import (
     SubscriptionRecord,
-    get_trial,
-    record_paid_trial,
     revoke_trial_subscription,
     upsert_subscription,
 )
 from cps_backend.services.tiers import Tier
 from cps_backend.utils.logging_setup import logger
-from cps_backend.utils.redaction import mask_email
 
 stripe.api_key = settings.stripe_secret_key
 
@@ -143,6 +141,13 @@ def _public_return_base_url(request_base_url: str | None = None) -> str:
         raise StripeCheckoutConfigurationError(
             "Billing return URL is not configured correctly."
         ) from None
+    production = getattr(settings, "is_production", settings.environment.strip().lower() == "production")
+    if production and (
+        settings.public_base_url is None or parsed.scheme != "https"
+        or parsed.netloc not in {"ericscott.ai", "www.ericscott.ai"}
+        or parsed.path not in {"", "/"}
+    ):
+        raise StripeCheckoutConfigurationError("Billing return URL is not configured correctly.")
     return urlunsplit((
         parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/", "", "",
     ))
@@ -176,11 +181,8 @@ def create_checkout_session(
         )
 
     base_url = _public_return_base_url(request_base_url)
-    # NOTE: the frontend is a single-page app with tab state, not a real
-    # router (no /billing path exists) — so these redirect to the root
-    # with a query param, and App.jsx reads that param on mount to jump
-    # to the Billing tab. If you later add real routing, change these to
-    # actual paths.
+    # Retain root-query return compatibility; the storefront also supports
+    # a distinct /billing deep link and verifies access through owner APIs.
     session = stripe.checkout.Session.create(
         mode="subscription",
         line_items=[{"price": price_id, "quantity": 1}],
@@ -194,20 +196,60 @@ def create_checkout_session(
         # webhook event.
         subscription_data={"metadata": {"tenant_id": tenant_id}},
     )
-    logger.info(
-        "checkout session created tenant=%s tier=%s session_id=%s customer_email=%s",
-        tenant_id,
-        tier.value,
-        session.id,
-        mask_email(customer_email),
-    )
-    return session.url
+    logger.info("enterprise checkout session created tier=%s", tier.value)
+    return _as_dict(session).get("url")
+
+
+def _consumer_environment() -> bool:
+    key = settings.stripe_secret_key
+    if key.startswith("sk_live_"):
+        live = True
+    elif key.startswith("sk_test_"):
+        live = False
+    else:
+        raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
+    if getattr(settings, "is_production", settings.environment.strip().lower() == "production") and not live:
+        raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
+    stripe.api_key = key
+    return live
+
+
+def _persist_consumer_session(session: Any, *, owner_id: str, order_id: str,
+                              plan: str, check_id: str | None, amount: int,
+                              livemode: bool, params: dict) -> str:
+    try:
+        obj = _as_dict(session)
+    except (ValueError, TypeError, AttributeError):
+        raise StripeCheckoutInvalidSessionError("Stripe returned an invalid checkout session.") from None
+    session_id = obj.get("id")
+    url = obj.get("url")
+    try:
+        _validated_url(url, schemes={"https"})
+    except ValueError:
+        raise StripeCheckoutInvalidSessionError("Stripe returned an invalid checkout session.") from None
+    if (not isinstance(session_id, str) or not clearcheck_store.SESSION_PATTERN.fullmatch(session_id)
+        or len(session_id) > 255 or not session_id.startswith("cs_live_" if livemode else "cs_test_")
+        or type(obj.get("livemode")) is not bool or obj["livemode"] != livemode
+        or obj.get("mode") != params["mode"]
+        or type(obj.get("amount_total")) is not int or obj["amount_total"] != amount
+        or obj.get("currency") != "usd"
+        or obj.get("metadata") != params["metadata"]
+        or obj.get("client_reference_id") != params["client_reference_id"]):
+        raise StripeCheckoutInvalidSessionError("Stripe returned an invalid checkout session.")
+    try:
+        clearcheck_store.record_purchase(session_id, owner_id=owner_id, order_id=order_id,
+            plan=plan, check_id=check_id, amount_cents=amount, currency="usd", mode=params["mode"],
+            livemode=livemode, metadata=params["metadata"], client_reference_id=params["client_reference_id"])
+    except ValueError:
+        raise StripeCheckoutInvalidSessionError("Stripe returned an invalid checkout session.") from None
+    return url
 
 
 def create_clearcheck_checkout_session(
     check_id: str,
     customer_email: str | None = None,
     *,
+    owner_id: str,
     request_base_url: str | None = None,
 ) -> str:
     """Creates a one-time-payment Stripe Checkout session that unlocks
@@ -216,17 +258,21 @@ def create_clearcheck_checkout_session(
     webhook knows which check to unlock."""
     _require_configured()
 
+    if clearcheck_store.get_check(check_id, owner_id) is None:
+        raise ClearCheckUnknownCheckError("Unknown owned report.")
+    livemode = _consumer_environment()
     price = settings.clearcheck_price_cents
-    if type(price) is not int or price <= 0:
+    if type(price) is not int or not 0 < price <= 99999999:
         raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
     base_url = _public_return_base_url(request_base_url)
+    order_id = "ord_" + secrets.token_hex(16)
 
     def callback(result: str) -> str:
         return base_url + "?" + urlencode({
             "clearcheck": result, "checkout": result, "check_id": check_id,
         })
 
-    session = stripe.checkout.Session.create(
+    params = dict(
         mode="payment",
         line_items=[
             {
@@ -242,15 +288,12 @@ def create_clearcheck_checkout_session(
         cancel_url=callback("cancelled"),
         customer_email=customer_email,
         client_reference_id=check_id,
-        metadata={"purpose": "clearcheck_unlock", "check_id": check_id},
+        metadata={"purpose": "clearcheck_unlock", "check_id": check_id,
+                  "plan": "single_report", "order_id": order_id, "owner_ref": owner_id},
     )
-    checkout_url = getattr(session, "url", None)
-    try:
-        _validated_url(checkout_url, schemes={"https"})
-    except ValueError:
-        raise StripeCheckoutInvalidSessionError(
-            "Stripe returned an invalid checkout session."
-        ) from None
+    session = stripe.checkout.Session.create(**params)
+    checkout_url = _persist_consumer_session(session, owner_id=owner_id, order_id=order_id,
+        plan="single_report", check_id=check_id, amount=price, livemode=livemode, params=params)
     logger.info("clearcheck checkout session created")
     return checkout_url
 
@@ -258,6 +301,8 @@ def create_clearcheck_checkout_session(
 def create_clearcheck_trial_checkout_session(
     customer_email: str | None = None,
     *,
+    owner_id: str,
+    check_id: str | None = None,
     request_base_url: str | None = None,
 ) -> str:
     """Charge $1 now and, when configured, start a seven-day subscription trial.
@@ -265,20 +310,46 @@ def create_clearcheck_trial_checkout_session(
     Price IDs are runtime environment variables so this addition does not
     require changing the shared application's settings or legacy tier prices.
     The configured setup Price must be a $1 USD one-time Price; the monthly
-    Price must be recurring. Missing either falls back to a $1 payment only.
+    Price must be recurring. Both absent means $1 payment-only access;
+    configuring only one is a fail-closed configuration error.
     """
     _require_configured()
+    if not clearcheck_store.owner_exists(owner_id):
+        raise ClearCheckUnknownCheckError("Unknown owner.")
+    if check_id is not None and clearcheck_store.get_check(check_id, owner_id) is None:
+        raise ClearCheckUnknownCheckError("Unknown owned report.")
+    livemode = _consumer_environment()
     base_url = _public_return_base_url(request_base_url)
     setup_price = os.environ.get("STRIPE_TRIAL_SETUP_PRICE_ID", "").strip()
     monthly_price = os.environ.get("STRIPE_MONTHLY_PRICE_ID", "").strip()
-    metadata = {"plan": "trial_7d", "product": "clearcheck_gate"}
+    if bool(setup_price) != bool(monthly_price):
+        raise StripeCheckoutConfigurationError("Trial prices must be configured together.")
+    order_id = "ord_" + secrets.token_hex(16)
+    metadata = {"plan": "trial_7d", "product": "clearcheck_gate",
+                "order_id": order_id, "owner_ref": owner_id}
+    if check_id is not None:
+        metadata["check_id"] = check_id
     params: dict[str, Any] = {
         "success_url": f"{base_url}?trial=active&session_id={{CHECKOUT_SESSION_ID}}",
         "cancel_url": f"{base_url}?trial=canceled",
         "customer_email": customer_email,
         "metadata": metadata,
+        "client_reference_id": order_id,
     }
     if setup_price and monthly_price:
+        for price_id, recurring in ((setup_price, False), (monthly_price, True)):
+            p = _as_dict(stripe.Price.retrieve(price_id))
+            if (p.get("active") is not True or p.get("currency") != "usd"
+                or type(p.get("livemode")) is not bool or p["livemode"] != livemode
+                or type(p.get("unit_amount")) is not int or not 0 < p["unit_amount"] <= 99999999
+                or (bool(p.get("recurring")) != recurring)
+                or (not recurring and p["unit_amount"] != 100)):
+                raise StripeCheckoutConfigurationError("Trial prices are not configured correctly.")
+            if recurring and (not isinstance(p["recurring"], dict)
+                or p["recurring"].get("interval") != "month"
+                or type(p["recurring"].get("interval_count")) is not int
+                or p["recurring"]["interval_count"] != 1):
+                raise StripeCheckoutConfigurationError("Trial prices are not configured correctly.")
         params.update(
             mode="subscription",
             line_items=[
@@ -301,14 +372,9 @@ def create_clearcheck_trial_checkout_session(
             }],
         )
     session = stripe.checkout.Session.create(**params)
-    checkout_url = getattr(session, "url", None)
-    try:
-        _validated_url(checkout_url, schemes={"https"})
-    except ValueError:
-        raise StripeCheckoutInvalidSessionError(
-            "Stripe returned an invalid checkout session."
-        ) from None
-    # Session IDs are bearer credentials for trial access: never log them.
+    checkout_url = _persist_consumer_session(session, owner_id=owner_id, order_id=order_id,
+        plan="trial_7d", check_id=check_id, amount=100, livemode=livemode, params=params)
+    # Session IDs remain private linkage, not consumer authorization; never log.
     logger.info("clearcheck trial checkout session created")
     return checkout_url
 
@@ -332,7 +398,7 @@ def create_portal_session(
 
 
 def create_clearcheck_trial_portal_session(
-    session_id: str,
+    owner_id: str,
     *,
     request_base_url: str | None = None,
 ) -> str | None:
@@ -341,17 +407,17 @@ def create_clearcheck_trial_portal_session(
     A paid customer's portal remains available after trial expiry/cancellation
     so they can manage any subsequent billing. Unknown sessions fail closed.
     """
-    record = get_trial(session_id)
+    record = clearcheck_store.owner_portal_trial(owner_id)
     if record is None:
         return None
-    if not record.stripe_subscription_id:
+    if not record["stripe_subscription_id"]:
         raise ClearCheckNoRecurringSubscriptionError(
             "This trial was a one-time $1 payment. There is no recurring "
             "subscription or automatic renewal to cancel; access expires "
             "after seven days."
         )
     portal_url = create_portal_session(
-        record.stripe_customer_id, request_base_url=request_base_url,
+        record["stripe_customer_id"], request_base_url=request_base_url,
     )
     try:
         _validated_url(portal_url, schemes={"https"})
@@ -423,7 +489,7 @@ def handle_webhook_event(event: stripe.Event) -> None:
         "checkout.session.completed",
         "checkout.session.async_payment_succeeded",
     ):
-        _handle_checkout_completed(data_object, event["id"], _as_dict(event).get("created"))
+        _handle_checkout_completed(data_object, event["id"], _as_dict(event).get("created"), _as_dict(event).get("livemode"))
     elif event_type == "checkout.session.async_payment_failed":
         logger.info("checkout asynchronous payment failed; no unlock performed")
     else:
@@ -438,121 +504,50 @@ def _is_clearcheck_trial(metadata: Any) -> bool:
     )
 
 
-def _handle_paid_trial(session: dict, completed_at: Any) -> None:
-    # Subscription trials normally use no_payment_required. Ours deliberately
-    # requires a paid $1 setup invoice; metadata alone cannot grant access.
-    if (
-        session.get("mode") not in {"payment", "subscription"}
-        or session.get("payment_status") != "paid"
-        or type(session.get("amount_total")) is not int
-        or session["amount_total"] != 100
-        or session.get("currency") != "usd"
-    ):
-        logger.info("clearcheck trial checkout is not a paid $1 checkout (no-op)")
-        return
-    session_id = session.get("id")
-    customer_id = session.get("customer")
-    subscription_id = session.get("subscription")
-    if (
-        not isinstance(session_id, str)
-        or not re.fullmatch(r"cs_(?:test|live)_[A-Za-z0-9]{16,}", session_id)
-        or len(session_id) > 255
-        or not isinstance(customer_id, str)
-        or not customer_id.startswith("cus_")
-        or (session.get("mode") == "subscription" and (
-            not isinstance(subscription_id, str) or not subscription_id.startswith("sub_")
-        ))
-    ):
-        logger.warning("clearcheck trial checkout lacks required identifiers (no-op)")
-        return
-    # Anchor to the signed successful event's timestamp, not webhook delivery.
-    # Old deliveries cannot manufacture another seven days. Missing timestamps
-    # in SDK/test fixtures use session creation, then now; replay is still a no-op.
-    timestamp = completed_at if type(completed_at) is int else session.get("created")
-    now = int(datetime.now(timezone.utc).timestamp())
-    if type(timestamp) is not int or timestamp <= 0:
-        timestamp = now
-    expires_at = min(timestamp, now) + 7 * 24 * 60 * 60
-    record_paid_trial(
-        session_id, customer_id,
-        subscription_id if session.get("mode") == "subscription" else None,
-        expires_at,
-    )
-    logger.info("clearcheck paid trial processed")
+def _handle_checkout_completed(session: dict, event_id: str, completed_at: Any = None,
+                               event_livemode: bool | None = None) -> None:
+    """Only a durable actual Checkout purchase can grant entitlement.
 
-
-def _handle_checkout_completed(session: dict, event_id: str, completed_at: Any = None) -> None:
-    """Unlocks a ClearCheck report when its one-time payment completes.
-    Idempotent on the Stripe event ID (see clearcheck_store.mark_unlocked)
-    — Stripe redeliveries are recorded no-ops. Trial checkouts get a separate
-    finite entitlement, never a permanent single-report unlock. Other
-    subscriptions are driven by customer.subscription.* events instead."""
+    No legacy metadata/reference fallback: unowned historical payments require
+    operator review. This predicate applies to completion and async success.
+    Signature verification remains in construct_webhook_event, unchanged.
+    """
     metadata = session.get("metadata")
     if metadata is None:
         metadata = {}
     if not isinstance(metadata, dict):
         raise ValueError("Invalid checkout metadata")
-    if _is_clearcheck_trial(metadata):
-        _handle_paid_trial(session, completed_at)
-        return
-    purpose = metadata.get("purpose")
-    if purpose is not None and purpose != "clearcheck_unlock":
-        logger.info("checkout session is not a clearcheck unlock (no-op)")
-        return
-    if session.get("mode") != "payment" or session.get("payment_status") != "paid":
-        logger.info("clearcheck checkout is not a paid one-time payment (no-op)")
-        return
-    check_id = metadata.get("check_id")
-    if check_id is None or check_id == "":
-        check_id = session.get("client_reference_id")
-    if check_id is None or check_id == "":
-        logger.error("clearcheck checkout lacks a check_id; no unlock performed")
-        return
-    if not isinstance(check_id, str) or not check_id.strip():
+    check = metadata.get("check_id")
+    if check is not None and (not isinstance(check, str) or not check.strip()):
         raise ValueError("Invalid checkout check identifier")
-    # Historical sessions may omit purpose. Recognize an explicit check_id,
-    # or a ClearCheck-prefixed client reference, but never unrelated products,
-    # plans, or tenant references. Exact IDs are preserved for legacy records.
-    if purpose is None and (
-        metadata.get("product") or metadata.get("plan")
-        or (not metadata.get("check_id") and not check_id.startswith("chk_"))
-    ):
-        logger.info("checkout session is not a clearcheck unlock (no-op)")
+    if not (_is_clearcheck_trial(metadata) or metadata.get("purpose") == "clearcheck_unlock"):
+        logger.info("checkout is not a bound consumer purchase (no-op)")
         return
-    outcome = clearcheck_store.mark_unlocked(check_id, event_id)
+    if session.get("payment_status") != "paid":
+        logger.info("consumer checkout is not paid (no-op)")
+        return
+    outcome = clearcheck_store.fulfill_purchase(session, event_id, completed_at, event_livemode)
     if outcome == clearcheck_store.UNKNOWN_CHECK:
-        raise ClearCheckUnknownCheckError("ClearCheck payment cannot yet be processed.")
-    logger.info("clearcheck payment processed")
+        raise ClearCheckUnknownCheckError("Consumer payment cannot yet be processed.")
+    logger.info("consumer payment processing outcome=%s", outcome)
 
 
 def _tenant_id_from_subscription(subscription: dict) -> str | None:
     tenant_id = subscription.get("metadata", {}).get("tenant_id")
     if not tenant_id:
-        logger.error(
-            "stripe subscription %s has no tenant_id metadata — cannot "
-            "attribute this event to a tenant",
-            subscription.get("id"),
-        )
+        logger.error("stripe subscription has no tenant attribution")
     return tenant_id
 
 
 def _tier_from_subscription(subscription: dict) -> Tier:
     items = subscription.get("items", {}).get("data", [])
     if not items:
-        logger.warning(
-            "stripe subscription %s has no line items; defaulting to FREE",
-            subscription.get("id"),
-        )
+        logger.warning("stripe subscription has no line items; defaulting to FREE")
         return Tier.FREE
     price_id = items[0]["price"]["id"]
     tier = _PRICE_ID_TO_TIER.get(price_id)
     if tier is None:
-        logger.warning(
-            "unrecognized stripe price_id=%s on subscription %s; "
-            "defaulting to FREE",
-            price_id,
-            subscription.get("id"),
-        )
+        logger.warning("unrecognized subscription price; defaulting to FREE")
         return Tier.FREE
     return tier
 
@@ -564,6 +559,7 @@ def _handle_subscription_upsert(subscription: dict) -> None:
         if subscription.get("status") in {"canceled", "incomplete_expired", "unpaid", "past_due"}:
             subscription_id = subscription.get("id")
             if isinstance(subscription_id, str) and subscription_id:
+                clearcheck_store.revoke_trial_subscription(subscription_id)
                 revoke_trial_subscription(subscription_id)
         return
     tenant_id = _tenant_id_from_subscription(subscription)
@@ -592,6 +588,7 @@ def _handle_subscription_deleted(subscription: dict) -> None:
     if _is_clearcheck_trial(subscription.get("metadata")):
         subscription_id = subscription.get("id")
         if isinstance(subscription_id, str) and subscription_id:
+            clearcheck_store.revoke_trial_subscription(subscription_id)
             revoke_trial_subscription(subscription_id)
         return
     tenant_id = _tenant_id_from_subscription(subscription)
@@ -619,10 +616,4 @@ def _handle_payment_failed(invoice: dict) -> None:
     the subsequent customer.subscription.updated event (status will
     become 'past_due') is what actually triggers the access downgrade
     via SubscriptionRecord.is_active()."""
-    customer_id = invoice.get("customer")
-    logger.warning(
-        "stripe payment failed customer=%s invoice=%s — expect a "
-        "subscription.updated event to follow with status=past_due",
-        customer_id,
-        invoice.get("id"),
-    )
+    logger.warning("stripe payment failed; expect subscription status update")
