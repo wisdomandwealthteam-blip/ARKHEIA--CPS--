@@ -100,17 +100,52 @@ def test_exact_default_cors_does_not_resurrect_historical_origin(clean_env):
     assert _allowed_origins() == list(PRODUCTION_FRONTEND_ORIGINS)
 
 
-@pytest.mark.parametrize("extra", ["https://fairnes.netlify.app", "https://other.example.com"])
-def test_production_cors_ignores_stale_configured_origins(clean_env, monkeypatch, extra):
+def test_production_cors_includes_configured_origins_once(clean_env, monkeypatch):
     monkeypatch.setenv("CPS_ENV", "production")
-    monkeypatch.setenv("CPS_ALLOWED_ORIGINS", f"https://ericscott.ai,{extra}")
-    assert Settings().allowed_origins == list(PRODUCTION_FRONTEND_ORIGINS)
-    assert "https://fairnes.netlify.app" not in _allowed_origins()
-    client = TestClient(app)
-    for origin in PRODUCTION_FRONTEND_ORIGINS:
-        response = client.get("/health", headers={"Origin": origin})
-        assert response.headers["access-control-allow-origin"] == origin
-    assert "access-control-allow-origin" not in client.get("/health", headers={"Origin": "https://fairnes.netlify.app"}).headers
+    extra = ["https://arkheia-cps-web.onrender.com", "https://arkheia-cps-frontend.netlify.app"]
+    monkeypatch.setenv("CPS_ALLOWED_ORIGINS", f" {extra[0]}, {FRONTEND_ORIGIN}, {extra[1]}, {extra[0]} ")
+    assert Settings().allowed_origins == [extra[0], FRONTEND_ORIGIN, extra[1], PRODUCTION_FRONTEND_ORIGINS[1]]
+
+
+@pytest.mark.parametrize("value", ["http://localhost:5173", "*", "https://example.com/path"])
+def test_production_cors_rejects_invalid_configured_origins(clean_env, monkeypatch, value):
+    monkeypatch.setenv("CPS_ENV", "production")
+    monkeypatch.setenv("CPS_ALLOWED_ORIGINS", value)
+    with pytest.raises(ValueError, match="exact valid"):
+        Settings()
+
+
+def test_production_cors_middleware_uses_configured_origins(clean_env, monkeypatch):
+    monkeypatch.setenv("CPS_ENV", "production")
+    monkeypatch.setenv("CPS_ALLOWED_ORIGINS",
+                       "https://arkheia-cps-web.onrender.com,https://arkheia-cps-frontend.netlify.app")
+    script = """
+from fastapi.testclient import TestClient
+from cps_backend.main import app
+
+client = TestClient(app)
+for origin in (
+    "https://ericscott.ai",
+    "https://www.ericscott.ai",
+    "https://arkheia-cps-web.onrender.com",
+    "https://arkheia-cps-frontend.netlify.app",
+):
+    response = client.get("/health", headers={"Origin": origin})
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-credentials"] == "true"
+    response = client.options("/health", headers={
+        "Origin": origin, "Access-Control-Request-Method": "GET",
+    })
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+
+origin = "https://unconfigured.example.com"
+assert "access-control-allow-origin" not in client.get("/health", headers={"Origin": origin}).headers
+assert client.options("/health", headers={
+    "Origin": origin, "Access-Control-Request-Method": "GET",
+}).status_code == 400
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=os.environ.copy(), check=True)
 
 
 @pytest.fixture

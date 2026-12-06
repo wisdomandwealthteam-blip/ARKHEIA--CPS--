@@ -95,9 +95,7 @@ def _allowed_origins() -> list[str]:
     origins = _env_list("CPS_ALLOWED_ORIGINS", list(PRODUCTION_FRONTEND_ORIGINS))
     if len(origins) > 32 or any(not _valid_origin(o, production=_environment() == "production") for o in origins):
         raise ValueError("CPS_ALLOWED_ORIGINS must contain exact valid web origins")
-    if _environment() == "production":
-        return list(PRODUCTION_FRONTEND_ORIGINS)
-    # Keep both supported storefronts, without resurrecting historical clients.
+    # Keep both supported storefronts alongside explicitly configured origins.
     return list(dict.fromkeys([*origins, *PRODUCTION_FRONTEND_ORIGINS]))
 
 
@@ -160,8 +158,8 @@ class Settings:
             object.__setattr__(self, "public_base_url", value)
         if any(not _valid_origin(o, production=self.is_production) for o in self.allowed_origins):
             raise ValueError("CPS_ALLOWED_ORIGINS must contain exact valid web origins")
-        if self.is_production and set(self.allowed_origins) != set(PRODUCTION_FRONTEND_ORIGINS):
-            raise ValueError("CPS_ALLOWED_ORIGINS must contain only approved storefront origins")
+        if self.is_production and not set(PRODUCTION_FRONTEND_ORIGINS).issubset(self.allowed_origins):
+            raise ValueError("CPS_ALLOWED_ORIGINS must include the approved storefront origins")
 
 
 settings = Settings()
