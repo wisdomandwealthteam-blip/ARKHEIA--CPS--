@@ -16,7 +16,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from cps_backend.config import (DEVELOPMENT_API_KEY, FRONTEND_ORIGIN, PRODUCTION_FRONTEND_ORIGINS,
+from cps_backend.config import (CORS_FRONTEND_ORIGINS, DEVELOPMENT_API_KEY, FRONTEND_ORIGIN, PRODUCTION_FRONTEND_ORIGINS,
                                 Settings, _allowed_origins, _env_bool, settings)
 from cps_backend.main import _BoundedBodies, _BoundedConsumerReads, app
 from cps_backend.routers import billing
@@ -97,14 +97,16 @@ def test_malformed_or_wildcard_cors_configuration_fails(clean_env, monkeypatch, 
 
 
 def test_exact_default_cors_does_not_resurrect_historical_origin(clean_env):
-    assert _allowed_origins() == list(PRODUCTION_FRONTEND_ORIGINS)
+    assert _allowed_origins() == list(CORS_FRONTEND_ORIGINS)
 
 
 def test_production_cors_includes_configured_origins_once(clean_env, monkeypatch):
     monkeypatch.setenv("CPS_ENV", "production")
-    extra = ["https://arkheia-cps-web.onrender.com", "https://arkheia-cps-frontend.netlify.app"]
+    extra = ["https://unlisted.example", "https://other-unlisted.example"]
     monkeypatch.setenv("CPS_ALLOWED_ORIGINS", f" {extra[0]}, {FRONTEND_ORIGIN}, {extra[1]}, {extra[0]} ")
-    assert Settings().allowed_origins == [extra[0], FRONTEND_ORIGIN, extra[1], PRODUCTION_FRONTEND_ORIGINS[1]]
+    expected = [extra[0], FRONTEND_ORIGIN, extra[1]]
+    expected.extend(origin for origin in CORS_FRONTEND_ORIGINS if origin not in expected)
+    assert Settings().allowed_origins == expected
 
 
 @pytest.mark.parametrize("value", ["http://localhost:5173", "*", "https://example.com/path"])

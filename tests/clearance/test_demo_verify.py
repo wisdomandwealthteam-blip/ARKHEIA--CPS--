@@ -394,8 +394,11 @@ def test_configured_production_state_head_trust_and_jsonl_unchanged(client, monk
     assert {name: getattr(prod, name) for name in attrs} == state
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == files
     assert client.get("/api/clearance/head").content == head_wire
-    assert set(json.loads(head_wire)) == {"engine_public_key", "public_key_id", "head_hash", "length", "lamport", "policy_version"}
-    assert "chain_head" not in json.loads(head_wire)
+    head = json.loads(head_wire)
+    assert set(head) == {"engine_public_key", "public_key_id", "head_hash", "length",
+                         "lamport", "policy_version", "chain_head", "receipt_count"}
+    assert head["chain_head"] == head["head_hash"]
+    assert head["receipt_count"] == head["length"]
 
 
 @pytest.mark.parametrize("fault", ["unconfigured", "bootstrap", "head"])

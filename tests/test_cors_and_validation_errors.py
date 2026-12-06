@@ -8,7 +8,7 @@ import pytest
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
-from cps_backend.config import FRONTEND_ORIGIN, settings
+from cps_backend.config import CORS_FRONTEND_ORIGINS, FRONTEND_ORIGIN, settings
 from cps_backend.main import _CORSApplication, app, fastapi_app
 from cps_backend.routers import clearcheck
 
@@ -55,6 +55,14 @@ def test_preflight_allows_checkout_and_request_headers(client):
     _assert_cors(response)
     assert "POST" in response.headers["access-control-allow-methods"]
     assert response.headers["access-control-allow-headers"] == "content-type,x-api-key"
+
+
+@pytest.mark.parametrize("origin", CORS_FRONTEND_ORIGINS)
+def test_updated_frontend_origins_receive_cors(origin):
+    response = TestClient(app).get("/health", headers={"Origin": origin})
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-credentials"] == "true"
 
 
 def test_normal_cors_exposes_request_id_and_preserves_fastapi_internals(client):

@@ -16,6 +16,11 @@ from cps_backend.product_metadata import PRODUCT_TITLE
 DEVELOPMENT_API_KEY = "demo-key-local-dev"
 FRONTEND_ORIGIN = "https://ericscott.ai"
 PRODUCTION_FRONTEND_ORIGINS = (FRONTEND_ORIGIN, "https://www.ericscott.ai")
+CORS_FRONTEND_ORIGINS = (
+    "https://arkheia-cps-web.onrender.com",
+    "https://fairnes.netlify.app",
+    *PRODUCTION_FRONTEND_ORIGINS,
+)
 
 
 def _render_production() -> bool:
@@ -92,11 +97,11 @@ def _allowed_origins() -> list[str]:
     raw = os.environ.get("CPS_ALLOWED_ORIGINS")
     if raw is not None and raw.strip() and any(not o.strip() for o in raw.split(",")):
         raise ValueError("CPS_ALLOWED_ORIGINS must contain exact valid web origins")
-    origins = _env_list("CPS_ALLOWED_ORIGINS", list(PRODUCTION_FRONTEND_ORIGINS))
+    origins = _env_list("CPS_ALLOWED_ORIGINS", list(CORS_FRONTEND_ORIGINS))
     if len(origins) > 32 or any(not _valid_origin(o, production=_environment() == "production") for o in origins):
         raise ValueError("CPS_ALLOWED_ORIGINS must contain exact valid web origins")
-    # Keep both supported storefronts alongside explicitly configured origins.
-    return list(dict.fromkeys([*origins, *PRODUCTION_FRONTEND_ORIGINS]))
+    # Keep all approved frontends alongside explicitly configured origins.
+    return list(dict.fromkeys([*origins, *CORS_FRONTEND_ORIGINS]))
 
 
 def _api_keys() -> list[str]:
@@ -158,8 +163,8 @@ class Settings:
             object.__setattr__(self, "public_base_url", value)
         if any(not _valid_origin(o, production=self.is_production) for o in self.allowed_origins):
             raise ValueError("CPS_ALLOWED_ORIGINS must contain exact valid web origins")
-        if self.is_production and not set(PRODUCTION_FRONTEND_ORIGINS).issubset(self.allowed_origins):
-            raise ValueError("CPS_ALLOWED_ORIGINS must include the approved storefront origins")
+        if self.is_production and not set(CORS_FRONTEND_ORIGINS).issubset(self.allowed_origins):
+            raise ValueError("CPS_ALLOWED_ORIGINS must include the approved frontend origins")
 
 
 settings = Settings()

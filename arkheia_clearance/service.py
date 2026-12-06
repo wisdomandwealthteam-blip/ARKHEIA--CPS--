@@ -53,7 +53,12 @@ class ClearanceService:
                 return 405, JSON_HEADERS, wire.jcs({"error": "method_not_allowed"})
             if self.engine is None:
                 return 503, JSON_HEADERS, UNAVAILABLE
-            return 200, JSON_HEADERS, wire.jcs(self.engine.head_snapshot())
+            snapshot = self.engine.head_snapshot()
+            return 200, JSON_HEADERS, wire.jcs({
+                **snapshot,
+                "chain_head": snapshot["head_hash"],
+                "receipt_count": snapshot["length"],
+            })
         if path not in (MANDATE_EP, AEGIS_EP):
             return 404, JSON_HEADERS, wire.jcs({"error": "not_found"})
         if method != "POST":
