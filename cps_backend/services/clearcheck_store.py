@@ -273,10 +273,33 @@ def owner_exists(owner_id: str) -> bool:
 def get_check(check_id: str, owner_id: str | None = None) -> dict | None:
     """owner_id is required by HTTP callers. None is internal legacy inspection."""
     with _locked():
-        row = _read_all()["checks"].get(check_id)
+        data = _read_all()
+        row = data["checks"].get(check_id)
         if row and (owner_id is None or row.get("owner_id") == owner_id):
-            return copy.deepcopy(row)
+            result = copy.deepcopy(row)
+            if owner_id is not None:
+                result["unlocked"] = _has_paid_report(data, check_id, owner_id)
+            return result
         return None
+
+
+def _has_paid_report(data: dict, check_id: str, owner_id: str) -> bool:
+    row = data["checks"][check_id]
+    if row.get("unlocked") is not True:
+        return False
+    for order in data["orders"].values():
+        event_id = order.get("paid_event_id")
+        if (order["owner_id"] == owner_id and order["plan"] == "single_report"
+                and order["check_id"] == check_id and order["status"] == "paid"
+                and isinstance(event_id, str) and event_id
+                and event_id == row.get("unlock_event_id")
+                and event_id in data["processed_events"]):
+            return True
+    for legacy_id, recovery in data.get("legacy_recoveries", {}).items():
+        if (recovery["new_check_id"] == check_id and recovery["owner_id"] == owner_id
+                and data["checks"][legacy_id].get("unlocked") is True):
+            return True
+    return False
 
 
 def save_owned_check(record: dict, owner_id: str, content_digest: str) -> dict:
@@ -286,7 +309,9 @@ def save_owned_check(record: dict, owner_id: str, content_digest: str) -> dict:
             raise ValueError("Unknown owner")
         for row in data["checks"].values():
             if row.get("owner_id") == owner_id and row.get("content_digest") == content_digest:
-                return copy.deepcopy(row)
+                result = copy.deepcopy(row)
+                result["unlocked"] = _has_paid_report(data, row["check_id"], owner_id)
+                return result
         row = {**copy.deepcopy(record), "check_id": "chk_" + secrets.token_hex(16), "owner_id": owner_id, "content_digest": content_digest, "created_at": _now(), "unlocked": False}
         data["checks"][row["check_id"]] = row
         _write_all(data)
@@ -397,7 +422,7 @@ def fulfill_purchase(session: dict, event_id: str, completed_at: int | None, eve
             return DUPLICATE_EVENT
         order.update(status="paid", paid_at=_now(), paid_event_id=event_id)
         if p["plan"] == "single_report":
-            if not row.get("unlocked"):
+            if not _has_paid_report(data, p["check_id"], p["owner_id"]):
                 row.update(unlocked=True, unlocked_at=_now(), unlock_event_id=event_id)
         else:
             data["trials"][session_id] = dict(owner_id=p["owner_id"], stripe_customer_id=customer,
@@ -409,15 +434,41 @@ def fulfill_purchase(session: dict, event_id: str, completed_at: int | None, eve
         return UNLOCKED
 
 
+def _has_paid_trial(data: dict, session_id: str, trial: dict) -> bool:
+    purchase = data["purchases"][session_id]
+    order = data["orders"][purchase["order_id"]]
+    event_id = order.get("paid_event_id")
+    try:
+        paid_at = datetime.fromisoformat(order["paid_at"])
+        if paid_at.tzinfo is None:
+            return False
+        latest_expiry = paid_at.timestamp() + 7 * 24 * 60 * 60
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+    return (order["status"] == "paid" and isinstance(event_id, str) and bool(event_id)
+            and ((purchase["mode"] == "subscription") == bool(trial["stripe_subscription_id"]))
+            and event_id in data["processed_events"] and trial["trial_expires_at"] <= latest_expiry)
+
+
+def _effective_trial(data: dict, trial: dict) -> dict:
+    result = copy.deepcopy(trial)
+    if result["stripe_subscription_id"] in data["revoked_subscriptions"]:
+        result["status"] = "canceled"
+    return result
+
+
 def get_owned_trial(session_id: str, owner_id: str) -> dict | None:
     with _locked():
-        row = _read_all()["trials"].get(session_id)
-        return copy.deepcopy(row) if row and row["owner_id"] == owner_id else None
+        data = _read_all()
+        row = data["trials"].get(session_id)
+        return _effective_trial(data, row) if row and row["owner_id"] == owner_id and _has_paid_trial(data, session_id, row) else None
 
 
 def owner_trial(owner_id: str) -> dict | None:
     with _locked():
-        trials = [copy.deepcopy(t) for t in _read_all()["trials"].values() if t["owner_id"] == owner_id]
+        data = _read_all()
+        trials = [_effective_trial(data, t) for session_id, t in data["trials"].items()
+                  if t["owner_id"] == owner_id and _has_paid_trial(data, session_id, t)]
     # Prefer usable/most recent entitlement, but preserve portal availability
     # after expiry or cancellation of a recurring subscription.
     now = datetime.now(timezone.utc).timestamp()
@@ -426,7 +477,9 @@ def owner_trial(owner_id: str) -> dict | None:
 
 def owner_portal_trial(owner_id: str) -> dict | None:
     with _locked():
-        trials = [copy.deepcopy(t) for t in _read_all()["trials"].values() if t["owner_id"] == owner_id]
+        data = _read_all()
+        trials = [_effective_trial(data, t) for session_id, t in data["trials"].items()
+                  if t["owner_id"] == owner_id and _has_paid_trial(data, session_id, t)]
     recurring = [t for t in trials if t["stripe_subscription_id"]]
     rows = recurring or trials
     return max(rows, key=lambda t: t["trial_expires_at"]) if rows else None

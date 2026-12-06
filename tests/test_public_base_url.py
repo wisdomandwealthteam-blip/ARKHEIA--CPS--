@@ -239,7 +239,7 @@ def test_invalid_public_config_routes_return_sanitized_503(path, body, stripe_ca
 
 
 @pytest.mark.parametrize("subscription", [False, True])
-def test_trial_callbacks_preserve_placeholder_amount_and_metadata(subscription, monkeypatch, stripe_calls):
+def test_trial_callbacks_exclude_session_id_and_preserve_amount_and_metadata(subscription, monkeypatch, stripe_calls):
     if subscription:
         monkeypatch.setenv("STRIPE_TRIAL_SETUP_PRICE_ID", "price_trial_setup")
         monkeypatch.setenv("STRIPE_MONTHLY_PRICE_ID", "price_trial_monthly")
@@ -247,7 +247,7 @@ def test_trial_callbacks_preserve_placeholder_amount_and_metadata(subscription, 
         "customer@example.invalid", owner_id=OWNER, request_base_url=RENDER_ORIGIN + "/",
     )
     params = stripe_calls[0].call_args.kwargs
-    assert params["success_url"] == RENDER_ORIGIN + "/?trial=active&session_id={CHECKOUT_SESSION_ID}"
+    assert params["success_url"] == RENDER_ORIGIN + "/?trial=active"
     assert params["cancel_url"] == RENDER_ORIGIN + "/?trial=canceled"
     assert "ericscott.ai" not in repr(params)
     assert params["metadata"]["plan"] == "trial_7d"

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from cps_backend.config import (DEVELOPMENT_API_KEY, FRONTEND_ORIGIN, PRODUCTION_FRONTEND_ORIGINS,
                                 Settings, _allowed_origins, _env_bool, settings)
-from cps_backend.main import _BoundedBodies, app
+from cps_backend.main import _BoundedBodies, _BoundedConsumerReads, app
 from cps_backend.routers import billing
 from cps_backend.services import auth, billing_store
 from cps_backend.utils.logging_setup import disable_asgi_access_logs
@@ -98,6 +98,13 @@ def test_malformed_or_wildcard_cors_configuration_fails(clean_env, monkeypatch, 
 
 def test_exact_default_cors_does_not_resurrect_historical_origin(clean_env):
     assert _allowed_origins() == list(PRODUCTION_FRONTEND_ORIGINS)
+
+
+@pytest.mark.parametrize("extra", ["https://fairnes.netlify.app", "https://other.example.com"])
+def test_production_cors_ignores_stale_configured_origins(clean_env, monkeypatch, extra):
+    monkeypatch.setenv("CPS_ENV", "production")
+    monkeypatch.setenv("CPS_ALLOWED_ORIGINS", f"https://ericscott.ai,{extra}")
+    assert Settings().allowed_origins == list(PRODUCTION_FRONTEND_ORIGINS)
     assert "https://fairnes.netlify.app" not in _allowed_origins()
     client = TestClient(app)
     for origin in PRODUCTION_FRONTEND_ORIGINS:
@@ -268,6 +275,28 @@ def test_production_general_body_rate_quota_is_bounded(isolated_settings):
     async def send(message):
         output.append(message)
     for expected in (204, 204, 429):
+        output.clear()
+        asyncio.run(middleware(scope, receive, send))
+        assert output[0]["status"] == expected
+
+
+@pytest.mark.parametrize("path", ["/api/clearcheck/report/chk_test", "/api/clearcheck/trial/status",
+                                  "/api/clearcheck/orders", "/v1/public-keys"])
+def test_production_consumer_reads_are_rate_limited_before_dispatch(isolated_settings, path):
+    from arkheia_clearance.ingress import Admission
+    object.__setattr__(settings, "environment", "production")
+    async def downstream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    middleware = _BoundedConsumerReads(downstream)
+    middleware.admission = Admission(capacity=1, refill_per_second=1, concurrency=1, clock=lambda: 0)
+    scope = {"type": "http", "method": "GET", "path": path, "headers": []}
+    output = []
+    async def receive():
+        return {"type": "http.request", "body": b""}
+    async def send(message):
+        output.append(message)
+    for expected in (204, 429):
         output.clear()
         asyncio.run(middleware(scope, receive, send))
         assert output[0]["status"] == expected
