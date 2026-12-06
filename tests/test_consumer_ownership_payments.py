@@ -482,11 +482,12 @@ def test_production_return_never_falls_back_to_request_host(base):
         stripe_service._public_return_base_url("https://evil.example")
 
 
-def test_production_live_fixture_purchase_remains_strictly_live(client, monkeypatch):
+@pytest.mark.parametrize("prefix", ["sk_live_", "rk_live_"])
+def test_production_live_fixture_purchase_remains_strictly_live(client, monkeypatch, prefix):
     h = owner_headers(client)
     check = preview(client, h)
     object.__setattr__(settings, "environment", "production")
-    object.__setattr__(settings, "stripe_secret_key", "sk_live_local_fixture_never_network")
+    object.__setattr__(settings, "stripe_secret_key", prefix + "local_fixture_never_network")
     def create(**kw):
         row = fake_checkout(**kw)
         row["id"] = row["id"].replace("cs_test_", "cs_live_")

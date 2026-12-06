@@ -202,13 +202,18 @@ def create_checkout_session(
 
 def _consumer_environment() -> bool:
     key = settings.stripe_secret_key
-    if key.startswith("sk_live_"):
+    # Stripe restricted server keys are drop-in, least-privilege replacements
+    # for secret keys. Classification never grants payment or owner authority:
+    # actual Checkout and signed fulfillment still match the saved live mode.
+    if key.startswith(("sk_live_", "rk_live_")):
         live = True
-    elif key.startswith("sk_test_"):
+    elif key.startswith(("sk_test_", "rk_test_")):
         live = False
     else:
+        logger.warning("consumer billing key classification unrecognized")
         raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
     if getattr(settings, "is_production", settings.environment.strip().lower() == "production") and not live:
+        logger.warning("consumer billing test mode rejected in production")
         raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
     stripe.api_key = key
     return live
