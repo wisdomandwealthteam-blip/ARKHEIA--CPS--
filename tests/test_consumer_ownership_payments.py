@@ -32,7 +32,7 @@ def isolated(tmp_path, monkeypatch):
     values = dict(clearcheck_store_path=str(tmp_path / "checks.json"),
         billing_store_path=str(tmp_path / "subscriptions.json"), stripe_secret_key="sk_test_local_owned_only",
         stripe_webhook_secret=SECRET, public_base_url="https://ericscott.ai", environment="development",
-        clearcheck_price_cents=999, rate_limit_enabled=False)
+        clearcheck_price_cents=999, rate_limit_enabled=False, allow_stripe_test_mode=False)
     old = {k: getattr(settings, k) for k in values}
     for k, v in values.items():
         object.__setattr__(settings, k, v)
@@ -41,6 +41,7 @@ def isolated(tmp_path, monkeypatch):
     reset_http_admission()
     monkeypatch.delenv("STRIPE_TRIAL_SETUP_PRICE_ID", raising=False)
     monkeypatch.delenv("STRIPE_MONTHLY_PRICE_ID", raising=False)
+    monkeypatch.delenv("STRIPE_PRICE_ID", raising=False)
     # Every provider API is replaced with a local fixture; any missing mock
     # fails the test instead of making a payment or retrieving live records.
     monkeypatch.setattr(stripe.checkout.Session, "create", fake_checkout)
@@ -533,6 +534,108 @@ def test_production_checkout_requires_live_classification_and_approved_origin(cl
     monkeypatch.setattr(stripe.checkout.Session, "create", lambda **kw: called.append(kw) or fake_checkout(**kw))
     response = client.post(BASE + "/checkout", headers=h, json={"check_id": check})
     assert response.status_code == 503 and called == []
+
+
+@pytest.mark.parametrize("prefix", ["sk_test_", "rk_test_"])
+@pytest.mark.parametrize("plan", ["single_report", "trial_7d"])
+def test_explicit_sandbox_opt_in_creates_and_fulfills_test_purchase_in_production(client, prefix, plan):
+    h = owner_headers(client)
+    check = preview(client, h)
+    object.__setattr__(settings, "environment", "production")
+    object.__setattr__(settings, "stripe_secret_key", prefix + "local_fixture")
+    object.__setattr__(settings, "allow_stripe_test_mode", True)
+    p = checkout(client, h, check, plan)
+    assert p["livemode"] is False and p["mode"] == "payment"
+    assert webhook(client, p, event_live=True).status_code == 200
+    assert not store.was_event_processed("evt_owned_local")
+    assert webhook(client, p).status_code == 200
+    if plan == "single_report":
+        assert store.get_check(check, owner_from(h))["unlocked"]
+    else:
+        assert client.get(BASE + "/trial/status", headers=h).json()["trial_active"]
+
+
+def test_sandbox_price_is_used_and_purchase_amount_is_frozen(client, monkeypatch):
+    h = owner_headers(client)
+    check = preview(client, h)
+    object.__setattr__(settings, "environment", "production")
+    object.__setattr__(settings, "allow_stripe_test_mode", True)
+    monkeypatch.setenv("STRIPE_PRICE_ID", "price_sandbox_report")
+    monkeypatch.setattr(stripe.Price, "retrieve", lambda price_id: {
+        "active": True, "currency": "usd", "livemode": False,
+        "unit_amount": 1250, "recurring": None,
+    } if price_id == "price_sandbox_report" else pytest.fail("unexpected price"))
+    calls = []
+    def create(**kw):
+        calls.append(kw)
+        return {**fake_checkout(**kw), "amount_total": 1250}
+    monkeypatch.setattr(stripe.checkout.Session, "create", create)
+    p = checkout(client, h, check)
+    assert calls[0]["line_items"] == [{"price": "price_sandbox_report", "quantity": 1}]
+    assert p["amount_cents"] == 1250 and p["livemode"] is False
+    assert webhook(client, p).status_code == 200
+    assert store.get_check(check, owner_from(h))["unlocked"]
+
+
+def test_trial_does_not_use_single_report_price(client, monkeypatch):
+    h = owner_headers(client)
+    monkeypatch.setenv("STRIPE_PRICE_ID", "price_sandbox_report")
+    p = checkout(client, h, plan="trial_7d")
+    assert p["amount_cents"] == 100 and p["mode"] == "payment"
+
+
+def test_invalid_report_price_id_fails_before_provider_call(client, monkeypatch):
+    h = owner_headers(client)
+    check = preview(client, h)
+    monkeypatch.setenv("STRIPE_PRICE_ID", "not_a_price")
+    response = client.post(BASE + "/checkout", headers=h, json={"check_id": check})
+    assert response.status_code == 503 and response.json()["error"] == "checkout_config_invalid"
+    assert store.list_orders(owner_from(h)) == []
+
+
+def test_report_price_session_total_must_match_retrieved_price(client, monkeypatch):
+    h = owner_headers(client)
+    check = preview(client, h)
+    monkeypatch.setenv("STRIPE_PRICE_ID", "price_sandbox_report")
+    monkeypatch.setattr(stripe.Price, "retrieve", lambda _: {
+        "active": True, "currency": "usd", "livemode": False,
+        "unit_amount": 1250, "recurring": None,
+    })
+    response = client.post(BASE + "/checkout", headers=h, json={"check_id": check})
+    assert response.status_code == 502 and response.json()["error"] == "stripe_invalid_session"
+    assert store.list_orders(owner_from(h)) == []
+
+
+@pytest.mark.parametrize("update", [
+    {"active": False}, {"currency": "eur"}, {"livemode": True}, {"livemode": None},
+    {"unit_amount": 0}, {"unit_amount": True}, {"unit_amount": None},
+    {"unit_amount": 100000000}, {"recurring": {"interval": "month"}},
+])
+def test_invalid_report_price_fails_closed(client, monkeypatch, update):
+    h = owner_headers(client)
+    check = preview(client, h)
+    monkeypatch.setenv("STRIPE_PRICE_ID", "price_sandbox_report")
+    monkeypatch.setattr(stripe.Price, "retrieve", lambda _: {
+        "active": True, "currency": "usd", "livemode": False,
+        "unit_amount": 999, "recurring": None, **update,
+    })
+    called = []
+    monkeypatch.setattr(stripe.checkout.Session, "create", lambda **kw: called.append(kw))
+    response = client.post(BASE + "/checkout", headers=h, json={"check_id": check})
+    assert response.status_code == 503 and response.json()["error"] == "checkout_config_invalid"
+    assert called == [] and store.list_orders(owner_from(h)) == []
+
+
+def test_price_id_cannot_be_used_as_secret_key_even_with_sandbox_opt_in(client, monkeypatch, caplog):
+    h = owner_headers(client)
+    check = preview(client, h)
+    object.__setattr__(settings, "environment", "production")
+    object.__setattr__(settings, "allow_stripe_test_mode", True)
+    object.__setattr__(settings, "stripe_secret_key", "price_not_a_secret")
+    response = client.post(BASE + "/checkout", headers=h, json={"check_id": check})
+    assert response.status_code == 503 and response.json()["error"] == "checkout_config_invalid"
+    assert "consumer billing key classification unrecognized" in caplog.text
+    assert "price_not_a_secret" not in caplog.text + response.text
 
 
 @pytest.mark.parametrize("base", [None, "http://ericscott.ai", "https://evil.example", "https://ericscott.ai:443", "https://ericscott.ai/path"])

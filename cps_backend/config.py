@@ -134,6 +134,7 @@ class Settings:
     stripe_webhook_secret: str = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
     stripe_price_id_pro: str = os.environ.get("STRIPE_PRICE_ID_PRO", "")
     stripe_price_id_enterprise: str = os.environ.get("STRIPE_PRICE_ID_ENTERPRISE", "")
+    allow_stripe_test_mode: bool = field(default_factory=lambda: _env_bool("CPS_ALLOW_STRIPE_TEST_MODE", False))
 
     # Production never uses request Host or Render's API origin for payments.
     # None remains distinguishable from explicit invalid values in development.

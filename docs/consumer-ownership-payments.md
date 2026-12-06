@@ -30,9 +30,28 @@ An owned report's `unlocked` flag alone is insufficient: access requires a match
 
 ## Configuration and persistence
 
-No new package or required settings field is introduced. Persist `CPS_CLEARCHECK_STORE_PATH` and `CPS_BILLING_STORE_PATH` on the mounted disk. Existing settings include `clearcheck_price_cents`, `stripe_secret_key`, `public_base_url`, and `is_production`/`environment`. One-time price must be an integer 1..99,999,999 cents. Consumer Checkout requires `sk_test_` or `sk_live_` classification; production requires live. Production returns require an explicit approved HTTPS `ericscott.ai` or `www.ericscott.ai` origin and never fall back to request Host. Keep all secret values server-side.
+Persist `CPS_CLEARCHECK_STORE_PATH` and `CPS_BILLING_STORE_PATH` on the mounted disk. Consumer checkout classifies `STRIPE_SECRET_KEY` as live (`sk_live_` or `rk_live_`) or test (`sk_test_` or `rk_test_`). A `price_` ID, publishable key, or unknown prefix is not a secret key. Production rejects test keys unless `CPS_ALLOW_STRIPE_TEST_MODE=true` is explicitly set. **Test-mode payments grant normal persisted access:** enable this only on an isolated Sandbox deployment and store, never on a public live-payment deployment. Remove the opt-in before using live payments. Stripe restricted keys must have the permissions required for the APIs in use.
+
+For `single_report`, optional `STRIPE_PRICE_ID=price_...` selects an active one-time USD Stripe Price in the same live/test mode, with an integer unit amount of 1..99,999,999 cents. Its amount is frozen in the purchase. If absent or blank, `CPS_CLEARCHECK_PRICE_CENTS` supplies inline USD pricing (default `999`, same bounds); it is ignored when `STRIPE_PRICE_ID` is set. The price ID is never used to classify the secret key. Production returns use the approved HTTPS `PUBLIC_BASE_URL` (`https://ericscott.ai` by default, or `https://www.ericscott.ai`) and never fall back to request Host. Keep all secret values server-side.
 
 With neither trial price variable set, trial_7d is a one-time $1 seven-day purchase without renewal. Configuring exactly one of `STRIPE_TRIAL_SETUP_PRICE_ID` and `STRIPE_MONTHLY_PRICE_ID` is an error. With both configured, Stripe Prices are retrieved and checked for active, matching environment, USD, positive bounded amounts, $1 nonrecurring setup, and a recurring monthly product. Checkout's actual initial total must still be $1. Configure products only after product/payment review; do not promise recurring cancellation for the payment-only fallback.
+
+For an **isolated Render Sandbox** using the one-time report Price and payment-only seven-day access, set:
+
+| Render variable | Expected value |
+|---|---|
+| `CPS_ENV` | `production` (Render is production regardless) |
+| `CPS_ALLOW_STRIPE_TEST_MODE` | `true` |
+| `STRIPE_SECRET_KEY` | Stripe Sandbox `sk_test_...` or suitably permitted `rk_test_...` |
+| `STRIPE_PRICE_ID` | Sandbox `price_...` for the active one-time USD report Price; omit to use inline `CPS_CLEARCHECK_PRICE_CENTS` instead |
+| `CPS_CLEARCHECK_PRICE_CENTS` | Optional integer cents, default `999`, only used without `STRIPE_PRICE_ID` |
+| `STRIPE_TRIAL_SETUP_PRICE_ID`, `STRIPE_MONTHLY_PRICE_ID` | Both unset for $1 nonrenewing access; alternatively set both to the matching Sandbox Prices described above |
+| `PUBLIC_BASE_URL` | `https://ericscott.ai` or `https://www.ericscott.ai` |
+| `CPS_CLEARCHECK_STORE_PATH` | A writable persistent, isolated store, e.g. `/opt/render/project/src/data/clearcheck_checks.json` |
+| `CPS_BILLING_STORE_PATH` | A writable persistent, isolated store, e.g. `/opt/render/project/src/data/subscriptions.json` |
+| `STRIPE_WEBHOOK_SECRET` | Sandbox endpoint's `whsec_...`; required to fulfill paid sessions, not to create them |
+
+Register the Sandbox webhook endpoint (for example `https://<backend>/api/stripe/webhook`) for `checkout.session.completed` and `checkout.session.async_payment_succeeded`; a checkout return alone does not grant access. Test deliveries must match the saved test-mode purchase. The request also requires an owner bearer token and, for `single_report`, an owned check ID. The historical in-repository frontend sends `X-API-Key` instead and cannot use these consumer endpoints without a separate ownership integration. `POST /billing/create-checkout-session` is a separate API-key-authenticated enterprise subscription checkout: it uses `STRIPE_PRICE_ID_PRO` or `STRIPE_PRICE_ID_ENTERPRISE` and `STRIPE_SECRET_KEY`, not the consumer mode classifier or `STRIPE_PRICE_ID`.
 
 The original checks/events JSON gains version-2 owners, purchases, orders, trials and revocation sections additively. Old records, paid flags, event IDs and unknown legacy metadata are retained. Reads never silently reset corrupt data. Version-2 missing sections, malformed structures, duplicate JSON keys, NaN/infinity and inconsistent security linkage fail retryable/unavailable without overwriting the original. Historical trial SQLite remains intact for operator review but cannot grant consumer ownership.
 

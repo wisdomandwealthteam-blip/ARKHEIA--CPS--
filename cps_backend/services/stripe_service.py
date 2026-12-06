@@ -212,7 +212,8 @@ def _consumer_environment() -> bool:
     else:
         logger.warning("consumer billing key classification unrecognized")
         raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
-    if getattr(settings, "is_production", settings.environment.strip().lower() == "production") and not live:
+    if (getattr(settings, "is_production", settings.environment.strip().lower() == "production")
+            and not live and not settings.allow_stripe_test_mode):
         logger.warning("consumer billing test mode rejected in production")
         raise StripeCheckoutConfigurationError("Consumer billing environment is not configured.")
     stripe.api_key = key
@@ -266,9 +267,30 @@ def create_clearcheck_checkout_session(
     if clearcheck_store.get_check(check_id, owner_id) is None:
         raise ClearCheckUnknownCheckError("Unknown owned report.")
     livemode = _consumer_environment()
-    price = settings.clearcheck_price_cents
-    if type(price) is not int or not 0 < price <= 99999999:
-        raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
+    price_id = os.environ.get("STRIPE_PRICE_ID", "").strip()
+    if price_id:
+        if not price_id.startswith("price_"):
+            raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
+        price_object = _as_dict(stripe.Price.retrieve(price_id))
+        price = price_object.get("unit_amount")
+        if (price_object.get("active") is not True or price_object.get("currency") != "usd"
+                or type(price_object.get("livemode")) is not bool or price_object["livemode"] != livemode
+                or price_object.get("recurring") is not None
+                or type(price) is not int or not 0 < price <= 99999999):
+            raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
+        line_item = {"price": price_id, "quantity": 1}
+    else:
+        price = settings.clearcheck_price_cents
+        if type(price) is not int or not 0 < price <= 99999999:
+            raise StripeCheckoutConfigurationError("ClearCheck checkout is not configured.")
+        line_item = {
+            "price_data": {
+                "currency": "usd",
+                "unit_amount": price,
+                "product_data": {"name": "ClearCheck full report"},
+            },
+            "quantity": 1,
+        }
     base_url = _public_return_base_url(request_base_url)
     order_id = "ord_" + secrets.token_hex(16)
 
@@ -279,16 +301,7 @@ def create_clearcheck_checkout_session(
 
     params = dict(
         mode="payment",
-        line_items=[
-            {
-                "price_data": {
-                    "currency": "usd",
-                    "unit_amount": price,
-                    "product_data": {"name": "ClearCheck full report"},
-                },
-                "quantity": 1,
-            }
-        ],
+        line_items=[line_item],
         success_url=callback("success"),
         cancel_url=callback("cancelled"),
         customer_email=customer_email,
