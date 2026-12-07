@@ -30,7 +30,7 @@ from cps_backend.product_metadata import (
     PRODUCT_WEBSITE,
     commercial_metadata,
 )
-from cps_backend.routers import billing, clearcheck, governance, health, receipts, risk
+from cps_backend.routers import billing, clearcheck, governance, harmony, health, receipts, risk
 from cps_backend.routers import clearance, platform_checks
 from cps_backend.schemas.common import ErrorResponse
 from cps_backend.services import billing_store, clearcheck_store
@@ -64,6 +64,7 @@ for webhook_path in ("/api/stripe/webhook", "/api/clearcheck/webhook"):
     )
 fastapi_app.include_router(clearcheck.router)
 fastapi_app.include_router(governance.router)
+fastapi_app.include_router(harmony.router)
 # ARKHEIA DVE verify-only receipt gateway (additive): /v1/verify-receipt,
 # /v1/public-keys. The DVE gateway holds no DVE private signing key;
 # clearance below uses a separate, domain-separated signing key.
