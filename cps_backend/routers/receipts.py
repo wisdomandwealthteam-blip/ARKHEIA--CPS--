@@ -8,7 +8,7 @@ route is replaced). cps_backend acts as a verify-only gateway here:
       published keyring of trusted engine public keys.
   GET  /v1/public-keys    — the published keyring itself.
 
-This service holds no private signing keys. If a signing seed is ever
+This gateway uses no private signing keys. If the DVE engine signing seed is
 configured, or the trusted keyring is absent, these routes fail closed
 with 503 and the pass-through guard (services/receipt_gateway.guard)
 fails closed with 502.

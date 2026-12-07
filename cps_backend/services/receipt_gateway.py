@@ -12,7 +12,7 @@ Two responsibilities:
    (0-10000) — floats are rejected at canonicalization, so signatures
    never depend on float formatting.
 
-2. Gateway guard. cps_backend holds NO private signing keys. It only
+2. Gateway guard. This gateway uses NO private signing keys. It only
    loads the published keyring (``ARKHEIA_TRUSTED_KEYS_FILE``) and
    verifies receipts. ``guard()`` wraps every upstream pass-through:
    a body is forwarded only if it is a valid receipt signed by a
@@ -150,9 +150,9 @@ def _signing_seed_present() -> bool:
 
 def load_keyring() -> Keyring:
     """Load the trusted public keyring. Refuses to operate if a private
-    signing seed is configured for this service: cps_backend must never
-    hold engine signing keys (it would collapse the engine/gateway
-    separation the receipts rely on)."""
+    DVE engine signing seed is configured for this service: the gateway
+    must not share the upstream engine's key. Harmony and clearance use
+    separate keys and do not alter this gateway's trust configuration."""
     if _signing_seed_present():
         raise ReceiptGatewayError(
             "GATEWAY_HOLDS_SIGNING_KEY",
