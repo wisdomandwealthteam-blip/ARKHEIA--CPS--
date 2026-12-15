@@ -1,7 +1,7 @@
 services:
   - type: web
     name: arkheia-cps-backend
-    env: python
+    runtime: python
     plan: starter
     region: oregon
 
@@ -13,8 +13,8 @@ services:
 
     autoDeploy: true
 
-    # Persistent disk so subscription and ClearCheck records survive
-    # deploys and restarts. Both JSON stores below live on this mount.
+    # Persistent disk so subscription, ClearCheck and private pilot inquiry
+    # records survive deploys and restarts. All stores below use this mount.
     disk:
       name: arkheia-cps-data
       mountPath: /opt/render/project/src/data
@@ -57,3 +57,5 @@ services:
         value: /opt/render/project/src/data/subscriptions.json
       - key: CPS_CLEARCHECK_STORE_PATH
         value: /opt/render/project/src/data/clearcheck_checks.json
+      - key: CPS_PILOT_INQUIRY_STORE_PATH
+        value: /opt/render/project/src/data/pilot_inquiries.json

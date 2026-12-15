@@ -8,7 +8,7 @@ A deterministic pre-execution agent gate providing Mandate verification and Aegi
 
 ## Production architecture
 
-The public ClearCheck™ / ARKHEIA DVE™ storefront is a separate static Netlify deployment mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
+The public ARKHEIA storefront is a separate Render frontend deployment mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
 
 `https://arkheia-cps-10.onrender.com` is the API-only Render service. Its start command remains:
 
@@ -29,13 +29,13 @@ Backend responses also carry `X-Robots-Tag: noindex, nofollow`. Robots directive
 
 `GET /health` returns exactly `{"status":"ok"}`. The async handler has no dependencies and performs no database, filesystem, network, or thread-pool work. `HEAD /health` also returns 200. This is process liveness, not a database or third-party readiness check. An external monitor can use it; the endpoint alone does not configure UptimeRobot or guarantee avoidance of restart/cold-start latency.
 
-Production CORS always permits `https://ericscott.ai` and `https://www.ericscott.ai`, plus exact HTTPS origins listed in the comma-separated `CPS_ALLOWED_ORIGINS` environment variable. For the additional deployments, set:
+Production CORS always permits `https://ericscott.ai`, `https://www.ericscott.ai`, the default Render frontend `https://arkheia-cps-web.onrender.com`, and the existing historical `https://fairnes.netlify.app` origin, plus exact HTTPS origins listed in the comma-separated `CPS_ALLOWED_ORIGINS` environment variable. For additional deployments, set:
 
 ```text
-CPS_ALLOWED_ORIGINS=https://arkheia-cps-web.onrender.com,https://arkheia-cps-frontend.netlify.app
+CPS_ALLOWED_ORIGINS=https://additional-approved-frontend.example
 ```
 
-Omitting the variable permits only the two storefront origins. Remove stale entries: each configured origin is allowed to make credentialed browser requests. Wildcards, HTTP origins in production, and URLs with paths are rejected. CORS is a browser policy, not API authentication; it does not change the approved payment return origins.
+Omitting the variable retains the four built-in origins. Review optional stale entries: each configured origin is allowed to make credentialed browser requests. Wildcards, HTTP origins in production, and URLs with paths are rejected. CORS is a browser policy, not API authentication; it does not change the approved payment return origins. This inquiry addition does not alter the existing CORS allowlist.
 
 ## Public API metadata and endpoints
 
@@ -49,6 +49,7 @@ Omitting the variable permits only the two storefront origins. Remove stale entr
 - Governance: `POST /api/governance/check`, `GET /api/governance/checks/{receipt_id}`.
 - Receipt gateway: `POST /v1/verify-receipt`, `GET /v1/public-keys`.
 - Platform checks: `POST /api/settlement/check`, `POST /api/provenance/check`, `POST /api/custody/check`, `POST /api/edge/check`.
+- Anonymous pilot intake: `POST /api/pilot/inquiries`; exactly `name`, `work_email`, and `workflow_note` strings. HTTP 201 means durably recorded, not emailed. No public retrieval endpoint. See [the contract, deployment, and private retention guide](docs/pilot-inquiries.md).
 
 ## Billing and persistent data
 
@@ -57,6 +58,8 @@ For the separated production storefront, set `PUBLIC_BASE_URL=https://ericscott.
 Keep `STRIPE_WEBHOOK_SECRET` configured for the existing Render webhook endpoint. All aliases share raw-body signature verification and disk persistence. No checkout, webhook replay, payment, or production data migration is needed for this architecture change.
 
 `CPS_CLEARCHECK_STORE_PATH` defaults to `data/clearcheck_checks.json`. Keep it on the existing persistent disk at `/opt/render/project/src/data` and use one instance/process for this JSON-backed store. Store contents must never be publicly served. This change does not migrate, reset, or alter existing disk records.
+
+`CPS_PILOT_INQUIRY_STORE_PATH` defaults to `data/pilot_inquiries.json`; the Render Blueprint points it at `/opt/render/project/src/data/pilot_inquiries.json` on the same disk. It contains private contact/workflow data with receipt IDs and UTC timestamps. Only a successful fsynced commit yields a receipt; storage failures return retryable 503. No email provider or automatic retention job is configured. Authorized operators must privately retrieve, review, back up, and retain/delete records as described in [the inquiry guide](docs/pilot-inquiries.md).
 
 ## Development and regression tests
 
@@ -68,7 +71,7 @@ python -m pytest -q
 uvicorn cps_backend.main:app --reload
 ```
 
-The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. The historical ClearCheck frontend does not implement the current owner-capability contract and must not be deployed for payments. Update and deploy the standalone frontend repository on Netlify instead.
+The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. The historical ClearCheck frontend does not implement the current owner-capability contract and must not be deployed for payments. Update and deploy the standalone frontend repository on Render instead.
 
 Before deploying the session-free trial return, coordinate the standalone storefront: it must retain the browser owner capability, query owner-authenticated trial status without a session ID, and treat the return as pending until the server confirms payment. Review its SPA rewrites separately: API and webhook paths must not fall through to the SPA, and direct application paths must resolve on both approved storefront domains. This repository does not contain that deployment's rewrite configuration.
 
