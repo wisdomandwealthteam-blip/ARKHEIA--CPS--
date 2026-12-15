@@ -144,6 +144,8 @@ class Settings:
 
     billing_store_path: str = os.environ.get("CPS_BILLING_STORE_PATH", "data/subscriptions.json")
     clearcheck_store_path: str = os.environ.get("CPS_CLEARCHECK_STORE_PATH", "data/clearcheck_checks.json")
+    pilot_inquiry_store_path: str = field(default_factory=lambda: os.environ.get(
+        "CPS_PILOT_INQUIRY_STORE_PATH", "data/pilot_inquiries.json"))
     clearcheck_price_cents: int | None = field(default_factory=_clearcheck_price_cents)
 
     @property

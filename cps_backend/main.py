@@ -31,8 +31,9 @@ from cps_backend.product_metadata import (
     commercial_metadata,
 )
 from cps_backend.routers import billing, clearcheck, governance, harmony, health, receipts, risk
-from cps_backend.routers import clearance, platform_checks
+from cps_backend.routers import clearance, pilot, platform_checks
 from cps_backend.schemas.common import ErrorResponse
+from cps_backend.schemas.pilot import INQUIRY_PATH, MAX_BODY_BYTES as PILOT_MAX_BODY_BYTES
 from cps_backend.services import billing_store, clearcheck_store
 from cps_backend.utils.logging_setup import logger
 from cps_backend.utils.redaction import safe_validation_errors
@@ -52,7 +53,7 @@ fastapi_app = FastAPI(
 )
 
 # API-only origin. The public static storefront is deployed separately on
-# Netlify, with https://ericscott.ai as its sole production canonical origin.
+# Render, with https://ericscott.ai as its sole production canonical origin.
 fastapi_app.include_router(health.router)
 fastapi_app.include_router(risk.router)
 fastapi_app.include_router(billing.router)
@@ -70,6 +71,7 @@ fastapi_app.include_router(harmony.router)
 # clearance below uses a separate, domain-separated signing key.
 fastapi_app.include_router(receipts.router)
 fastapi_app.include_router(platform_checks.router)
+fastapi_app.include_router(pilot.router)
 # ARKHEIA Mandate / Aegis-Swarm pre-execution verification (additive):
 # /api/mandate/verify, /api/aegis/evaluate, /api/clearance/head. 503 unless configured.
 fastapi_app.include_router(clearance.router)
@@ -212,6 +214,8 @@ class _BoundedBodies:
 
     Clearance/demo own tighter pre-buffer gates. Consumer/webhook bodies have
     a 1 MiB limit, five-second total stream timeout and 16 nonqueued slots.
+    Pilot intake has a separate 16 KiB gate, 12-request burst, 1/sec refill and
+    two nonqueued slots, enforced in every environment. No forwarded-IP trust.
     No per-client quota map or raw body/target logging.
     """
     MAX_BYTES = 1_048_576
@@ -220,6 +224,7 @@ class _BoundedBodies:
     def __init__(self, app):
         self.app = app
         self.admission = Admission(capacity=128, refill_per_second=32, concurrency=16)
+        self.pilot_admission = Admission(capacity=12, refill_per_second=1, concurrency=2)
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}
@@ -227,7 +232,10 @@ class _BoundedBodies:
             return await self.app(scope, receive, send)
         # Production consumer throughput policy is not the offline/local
         # deterministic test contract. Slots, byte caps and timeout always apply.
-        rejected = self.admission.acquire(rate_limit=settings.is_production)
+        is_pilot = scope.get("path", "").rstrip("/") == INQUIRY_PATH
+        admission = self.pilot_admission if is_pilot else self.admission
+        max_bytes = PILOT_MAX_BODY_BYTES if is_pilot else self.MAX_BYTES
+        rejected = admission.acquire(rate_limit=is_pilot or settings.is_production)
         if rejected is not None:
             return await self._error(scope, receive, send, 429 if rejected == "rate_limited" else 503)
         try:
@@ -236,7 +244,7 @@ class _BoundedBodies:
                 if len(lengths) != 1 or not lengths[0] or any(c not in "0123456789" for c in lengths[0]):
                     return await self._error(scope, receive, send, 400)
                 normalized = lengths[0].lstrip("0") or "0"
-                if len(normalized) > 7 or int(normalized) > self.MAX_BYTES:
+                if len(normalized) > 7 or int(normalized) > max_bytes:
                     return await self._error(scope, receive, send, 413)
             body = bytearray()
             try:
@@ -247,7 +255,7 @@ class _BoundedBodies:
                         if message["type"] != "http.request":
                             return await self._error(scope, receive, send, 400)
                         chunk = message.get("body", b"")
-                        if len(body) + len(chunk) > self.MAX_BYTES:
+                        if len(body) + len(chunk) > max_bytes:
                             return await self._error(scope, receive, send, 413)
                         body.extend(chunk)
                         more = message.get("more_body", False)
@@ -269,14 +277,17 @@ class _BoundedBodies:
 
             return await self.app(scope, buffered_receive, send)
         finally:
-            self.admission.release()
+            admission.release()
 
     async def _error(self, scope, receive, send, code):
         request_id = str(uuid.uuid4())
+        retry_headers = {"Retry-After": "1"} if (
+            scope.get("path", "").rstrip("/") == INQUIRY_PATH and code in {429, 503}
+        ) else {}
         response = JSONResponse({"error": "request_rejected", "detail": "Request could not be accepted.",
                                  "request_id": request_id}, status_code=code,
                                 headers={"X-Request-ID": request_id, "Cache-Control": "no-store",
-                                         "X-Robots-Tag": "noindex, nofollow"})
+                                         "X-Robots-Tag": "noindex, nofollow", **retry_headers})
         await response(scope, receive, send)
 
 
