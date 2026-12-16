@@ -8,6 +8,13 @@
 | v0.4 | ARKHEIA DVE™ Positioning & Multi-Module Suite |
 | Clearance v1.0.0 | Mandate/Aegis integration and live swarm handoff |
 | Clearance v1.0.1 | 7™ branding, lease-capped signed permits and issuance-time expiry rejection |
+| Grid Harness v1.0 | Hardened Checkpoint Verification |
+
+## ARKHEIA Grid Harness — Hardened Checkpoint Verification (v1.0)
+
+- **Summary:** Authenticated audit checkpoints, strict signature-to-lineage binding, monotonic lease/replay guards, and saturating request counters across seven adversarial red-team scenario proofs.
+- **Verification:** Merged to `univ_engine` `main` (`7e5e084`) with passing Rust CI checks on both Rust 1.85.0 and Rust stable.
+- **Scope Note:** Current harness runs in-memory proof validation; persistent storage and external hardware keypair ownership are scoped for future deployment phases.
 
 ## Deployment Notes
 
