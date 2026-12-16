@@ -1,0 +1,13 @@
+{
+  "telemetry": {
+    "states": [
+      {"name": "active", "is_absorbing": false},
+      {"name": "success", "is_absorbing": true},
+      {"name": "failure", "is_absorbing": true}
+    ],
+    "transition_counts": {
+      "active": {"active": 5, "success": 3, "failure": 2}
+    },
+    "start_state": "active"
+  }
+}

@@ -18,6 +18,9 @@ class ErrorResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    app: str
+    environment: str
+    version: str
 
 
 class AggregateRiskOut(BaseModel):

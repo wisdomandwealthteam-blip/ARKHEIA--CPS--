@@ -86,4 +86,4 @@ def evaluate_housing(contract: HousingContractIn) -> HousingRiskOut:
         risk_score=weighted_score,
         risk_tier=_risk_tier_from_score(weighted_score),
         model_version=MODEL_VERSION,
-  )
+    )

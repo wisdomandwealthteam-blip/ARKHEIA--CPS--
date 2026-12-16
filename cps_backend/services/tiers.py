@@ -39,7 +39,7 @@ TIER_CONFIG: dict[Tier, TierConfig] = {
         tier=Tier.PRO,
         display_name="Pro",
         rate_limit_per_minute=300,
-        allowed_modules=frozenset({"auto", "housing", "aggregate"}),
+        allowed_modules=frozenset({"auto", "housing", "aggregate", "emergence"}),
         monthly_price_usd=49.0,
     ),
     Tier.ENTERPRISE: TierConfig(

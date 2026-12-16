@@ -110,4 +110,4 @@ def risk_aggregate(
         combined_risk_score=combined,
         combined_risk_tier=tier_label,
         components=components,
-  )
+    )

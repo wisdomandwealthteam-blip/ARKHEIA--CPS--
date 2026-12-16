@@ -1,82 +1,88 @@
-# ARKHEIA 7™ — Deterministic Agent Gate
+# CPS backend with emergence — hardened integration
 
-**Version 1.0.1 · Brand 7™ · Publisher ARKHEIA GROUP**
+This project packages the supplied CPS backend and emergence engine as one standard Python distribution, `cps-backend-with-emergence` version `0.2.0`. Both `cps_backend/` and `emergence/` are installed by setuptools. There are no Python import-path hacks.
 
-Website: [ericscott.ai](https://ericscott.ai).
+## Install, test, and run
 
-A deterministic pre-execution agent gate providing Mandate verification and Aegis-Swarm evaluation through the CPS FastAPI backend. The backend also retains deterministic auto and housing risk evaluation, subscription billing via Stripe, and ClearCheck verification APIs.
+From the extracted project root:
 
-## Production architecture
-
-The public ARKHEIA storefront is a separate Render frontend deployment mapped to `https://ericscott.ai` and `https://www.ericscott.ai`. Its sole canonical production origin is `https://ericscott.ai`. Public SEO metadata, readable initial HTML, `robots.txt`, and `sitemap.xml` belong in that frontend deployment.
-
-`https://arkheia-cps-10.onrender.com` is the API-only Render service. Its start command remains:
-
-```sh
-uvicorn cps_backend.main:app --host 0.0.0.0 --port $PORT --no-access-log
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m pytest -v --junitxml=test-results.xml
+uvicorn cps_backend.main:app --host 0.0.0.0 --port 8000
 ```
 
-It does not mount the historical consumer frontend, serve marketing HTML, or run an SSR frontend. Requests for the old frontend paths and assets return JSON 404 responses. FastAPI's interactive `/docs` and `/redoc` remain developer API documentation, not public marketing pages.
+For production without test dependencies, use `python -m pip install .`. The root `requirements.txt` and `cps_backend/requirements.txt` contain identical merged requirements; the engine adds NumPy, while its FastAPI, Pydantic, and Uvicorn requirements match the backend. `setup.py` reads the root manifest, and `pyproject.toml` uses the standard setuptools build backend. The development manifest installs the project as a real distribution before testing. An isolated Python subprocess verifies both packages import from site-packages outside the source directory.
 
-`GET /robots.txt` returns HTTP 200 `text/plain`:
+`requirements-tested.txt` records exact verification dependencies, excluding any local project URL. To reproduce those versions, install that file, then `python -m pip install --no-deps .`, then run pytest.
 
-```text
-User-agent: *
-Disallow: /
+The original `render.yaml` is retained. Its `pip install -r requirements.txt` build command works because both packages are in the deployment root; standard package installation is also supported. Both `uvicorn cps_backend.main:app` and the compatibility entry point `uvicorn emergence.main:app` serve the same protected CPS app, eliminating an unprotected duplicate engine app.
+
+## Authorization and quota
+
+`cps_backend/routers/emergence.py` includes the engine router through `APIRouter(dependencies=[Depends(require_emergence_access)])`. Every included emergence endpoint inherits authentication, tier authorization, and rate limiting.
+
+The dependency resolves the existing `get_api_key_context`, rejects a tier without `emergence` with 403, then calls the existing shared `check_rate_limit`. Free remains restricted to `auto`; Pro allows exactly `auto`, `housing`, `aggregate`, and `emergence`; Enterprise retains its wildcard. Pro receives **300 requests per sliding 60-second window per tenant**, shared across risk and emergence, not 300 per endpoint. Request 301 returns 429 with `Retry-After`. Failed authentication and tier denial do not consume quota. Authorized requests with invalid payloads can consume quota.
+
+The limiter now locks pruning, checking, and recording atomically so concurrent threads cannot overshoot. It remains in-memory and **single-process only**. Use one worker, or replace its public implementation with an atomic shared store such as Redis before scaling to multiple workers/instances. These tests do not certify distributed enforcement.
+
+Production must set `CPS_REQUIRE_AUTH=true` and configure `CPS_API_KEYS` and the existing billing settings. The included Render configuration already enables auth. The backend's original explicit development mode still permits a no-key Enterprise context when authentication is disabled; tests enable auth. Do not run that mode on a public production service.
+
+## Strict requests and bounded computation
+
+Every incoming request model inherits `ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)`, including nested telemetry, state specifications, and custom regime references. Unexpected fields and invalid structure return structured 422 errors. Pydantic exception contexts and raw input objects are not sent in error responses.
+
+Telemetry requires unique nonempty bounded names, a transient start state, at least one transient and one absorbing state, known source/target names, and nonnegative strict integer transition counts. Counts are bounded to `10**15` per entry and the request to 128 states. Positive outgoing observations from declared absorbing states are rejected instead of silently overwritten. Custom references are finite and bounded, and their names must be unique.
+
+Unobserved/zero-count transient rows are rejected rather than invented as self-loops. Unobserved absorbing rows remain valid and become pure self-loops. Sparse unobserved edges still mean zero estimated probability; results describe the estimated chain, not guarantees about unobserved real-world behavior.
+
+## Guarded absorbing-chain mathematics
+
+The domain layer requires finite nonnegative float64 stochastic matrices, unique states, and exact absorbing self-loops. Row sums must match one within absolute `1e-12`, with no relative tolerance or silent matrix normalization. Every transient state, including unreachable closed classes, must have a positive-probability path to an absorbing state.
+
+For `A = I - Q`, the solver requires the smallest singular value to be **greater than `1e-12`** and the 2-norm condition number to be **less than `1e12`**. The absolute singular-value bound detects near-zero scalar systems even though their condition number is one. These conservative limits deliberately reject numerically unsafe chains even if mathematically absorbing.
+
+One `numpy.linalg.solve` computes absorption probabilities and expected times from `[R, ones]`; matrix inversion is not used. SVD/solve failures become typed domain errors. Every solution row is checked for finite, nonnegative probabilities, sum-one within absolute `1e-10`, and finite nonnegative expected times. Only tiny boundary roundoff is clipped; materially invalid results are rejected.
+
+Numerical and model failures return 400 with `detail: {"code": "...", "message": "..."}`. Schema violations return 422 with error code, message, and structured locations. They do not return successful assessments or receipts.
+
+## Deterministic audit receipts
+
+Every 200 assessment contains a `receipt` with:
+
+- `algorithm`: `sha256`
+- `canonicalization`: `emergence-json-v1`
+- `assessment_version`: `0.2.0`
+- `input_sha256`: hash of the normalized validated request, including defaults
+- `output_sha256`: hash of the returned assessment body **excluding `receipt`**
+- `assessment_id`: SHA-256 of UTF-8 `emergence:0.2.0:<input_sha256>:<output_sha256>`
+
+Canonical JSON is UTF-8 `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`. JSON object key order is ignored; array order is preserved. This is a documented application protocol, not a claim of RFC 8785 compliance. Custom regime numeric values are normalized by the request schema.
+
+Distances are rounded to four decimals and expected steps to three using decimal half-even rounding. Negative zero is canonicalized to positive zero. Absorption probabilities use four-decimal largest-remainder rounding with state-name tie breaks; the returned distribution has exactly 10,000 integer probability units and does not lose mass through independent rounding. The digest covers these returned rounded values. Request IDs are nondeterministic HTTP headers and are intentionally outside the receipt.
+
+Repeated equivalent requests produce identical assessment bodies and receipts for this engine version. Input changes alter the input digest even when the estimated prediction is unchanged. Digests provide recomputable input/output consistency, **not digital signatures, trusted timestamps, caller identity, or tamper-proof storage**. A signer or append-only audit store is needed if those stronger guarantees are required.
+
+Use the shipped verifier:
+
+```bash
+python scripts/verify_assessment.py examples/request.json examples/response.json
 ```
 
-Backend responses also carry `X-Robots-Tag: noindex, nofollow`. Robots directives are crawler instructions, not authentication, and do not guarantee immediate removal of previously indexed URLs.
+It exits zero on verified input/output and nonzero on mismatches. The tests independently recompute hashes and also run the verifier against valid and tampered files.
 
-`GET /health` returns exactly `{"status":"ok"}`. The async handler has no dependencies and performs no database, filesystem, network, or thread-pool work. `HEAD /health` also returns 200. This is process liveness, not a database or third-party readiness check. An external monitor can use it; the endpoint alone does not configure UptimeRobot or guarantee avoidance of restart/cold-start latency.
+## Verification artifacts
 
-Production CORS always permits `https://ericscott.ai`, `https://www.ericscott.ai`, the default Render frontend `https://arkheia-cps-web.onrender.com`, and the existing historical `https://fairnes.netlify.app` origin, plus exact HTTPS origins listed in the comma-separated `CPS_ALLOWED_ORIGINS` environment variable. For additional deployments, set:
+`pytest-results.txt` contains the full, untruncated verbose pytest output; `test-results.xml` is its JUnit report. The suite covers real missing/invalid API-key 401, Free 403 before engine execution, Pro 200, Enterprise access, subscription downgrades, exact 300/301 limits and window expiry, quota sharing, concurrency, nested extra-field 422, malformed telemetry, singular/closed/non-absorbing chains, ill-conditioning, injected linear-algebra failures, deterministic receipts, rounding, tamper detection, and installed-package imports.
 
-```text
-CPS_ALLOWED_ORIGINS=https://additional-approved-frontend.example
-```
+Final verification on Python 3.12.3 and pytest 9.2.0: **182 passed, 0 failed**, with one third-party Starlette deprecation warning about its HTTPX test-client adapter. The warning was not suppressed. `pip check` reports no broken requirements.
 
-Omitting the variable retains the four built-in origins. Review optional stale entries: each configured origin is allowed to make credentialed browser requests. Wildcards, HTTP origins in production, and URLs with paths are rejected. CORS is a browser policy, not API authentication; it does not change the approved payment return origins. This inquiry addition does not alter the existing CORS allowlist.
+The valid three-state example has transition counts `active -> active: 5`, `active -> success: 3`, `active -> failure: 2`. It returns `success: 0.6`, `failure: 0.4`, and `expected_steps_to_absorption: 2.0`. The current reference library labels it `collapse_risk` with moderate confidence; that label is not a replacement for the absorption probabilities.
 
-## Public API metadata and endpoints
+## Remaining scope boundaries
 
-`GET /openapi.json` advertises `ARKHEIA 7™ — Deterministic Agent Gate` and product version `1.0.1`. Its `info.x-commercial` extension identifies the brand, publisher, website, and proprietary license. Internal imports remain `cps_backend` and `arkheia_clearance`.
+This hardening closes the tested integration and numerical failure paths; it is not a formal proof that all production/security edge cases are eliminated. The original billing store is also single-instance JSON persistence, and authentication is the existing configured-key scaffold, not an identity provider.
 
-- Clearance: `POST /api/mandate/verify`, `POST /api/aegis/evaluate`, `GET /api/clearance/head`.
-- Health and risk: `GET /health`, `POST /risk/auto`, `POST /risk/housing`, `POST /risk/aggregate`.
-- Billing: `POST /billing/create-checkout-session`, `POST /billing/create-portal-session`, `GET /billing/status`.
-- Signed Stripe webhooks: `/api/stripe/webhook`, `/billing/webhook`, `/api/clearcheck/webhook`.
-- ClearCheck: `POST /api/clearcheck/preview`, `POST /api/clearcheck/checkout`, `GET /api/clearcheck/report/{check_id}`, `GET /api/clearcheck/trial/status`, `POST /api/clearcheck/trial/portal`.
-- Governance: `POST /api/governance/check`, `GET /api/governance/checks/{receipt_id}`.
-- Receipt gateway: `POST /v1/verify-receipt`, `GET /v1/public-keys`.
-- Platform checks: `POST /api/settlement/check`, `POST /api/provenance/check`, `POST /api/custody/check`, `POST /api/edge/check`.
-- Anonymous pilot intake: `POST /api/pilot/inquiries`; exactly `name`, `work_email`, and `workflow_note` strings. HTTP 201 means durably recorded, not emailed. No public retrieval endpoint. See [the contract, deployment, and private retention guide](docs/pilot-inquiries.md).
-
-## Billing and persistent data
-
-For the separated production storefront, set `PUBLIC_BASE_URL=https://ericscott.ai` in Render so Stripe success, cancel, and portal callbacks return to the public frontend rather than the API-only domain. The existing URL validator and fail-closed behavior remain unchanged. Missing `PUBLIC_BASE_URL` retains the historical request-origin fallback; production must configure the public storefront explicitly. Local development may use a local frontend URL override.
-
-Keep `STRIPE_WEBHOOK_SECRET` configured for the existing Render webhook endpoint. All aliases share raw-body signature verification and disk persistence. No checkout, webhook replay, payment, or production data migration is needed for this architecture change.
-
-`CPS_CLEARCHECK_STORE_PATH` defaults to `data/clearcheck_checks.json`. Keep it on the existing persistent disk at `/opt/render/project/src/data` and use one instance/process for this JSON-backed store. Store contents must never be publicly served. This change does not migrate, reset, or alter existing disk records.
-
-`CPS_PILOT_INQUIRY_STORE_PATH` defaults to `data/pilot_inquiries.json`; the Render Blueprint points it at `/opt/render/project/src/data/pilot_inquiries.json` on the same disk. It contains private contact/workflow data with receipt IDs and UTC timestamps. Only a successful fsynced commit yields a receipt; storage failures return retryable 503. No email provider or automatic retention job is configured. Authorized operators must privately retrieve, review, back up, and retain/delete records as described in [the inquiry guide](docs/pilot-inquiries.md).
-
-## Development and regression tests
-
-```sh
-python -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-python -m pytest -q
-uvicorn cps_backend.main:app --reload
-```
-
-The historical `frontend/`, `clearcheck_frontend/`, `static/clearcheck/`, and unmounted `consumer_site` module are retained for source/build reference only. They are not part of the API's public routing and must not be remounted to solve storefront SEO. The historical ClearCheck frontend does not implement the current owner-capability contract and must not be deployed for payments. Update and deploy the standalone frontend repository on Render instead.
-
-Before deploying the session-free trial return, coordinate the standalone storefront: it must retain the browser owner capability, query owner-authenticated trial status without a session ID, and treat the return as pending until the server confirms payment. Review its SPA rewrites separately: API and webhook paths must not fall through to the SPA, and direct application paths must resolve on both approved storefront domains. This repository does not contain that deployment's rewrite configuration.
-
-## Security and license
-
-Tenant identifiers are opaque SHA-256 digests of API keys. Raw keys are never stored in tenant IDs, log lines, or Stripe metadata. Unauthenticated requests in development fall back to the FREE tier, not a privileged tier. Validation diagnostics redact submitted sensitive values.
-
-Proprietary commercial software. Copyright (c) Eric A. Scott / ARKHEIA GROUP. All rights reserved. Public metadata does not grant an open-source license.
+Bootstrap samples are still not used to produce confidence intervals (`confidence_interval` remains null). Generic HTTP governance intervention computation is still not implemented; target requests yield explanatory notes, not interventions. No unsupported capability is represented as a computed result. The original engine scope document is preserved in `docs/EMERGENCE_SCOPE_AND_LIMITATIONS.md`; the hardening above supersedes its older implementation details where applicable.
